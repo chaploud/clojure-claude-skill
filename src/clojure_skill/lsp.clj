@@ -268,9 +268,17 @@
         by-file (if file
                   {file (:diagnostics resp)}
                   (update-keys (:diagnostics resp) uri-key->path))
-        reported (for [[path diags] by-file
-                       d diags]
-                   (do (print-diagnostic path d) d))]
+        ;; Errors first: a missing closer produces one error and a trail of
+        ;; warnings it caused, and a caller that truncates the output must still
+        ;; see the cause.
+        reported (sort-by (fn [[path {:keys [severity range]}]]
+                            [(or severity 5) path
+                             (get-in range [:start :line]) (get-in range [:start :character])])
+                          (for [[path diags] by-file
+                                d diags]
+                            [path d]))]
+    (doseq [[path d] reported]
+      (print-diagnostic path d))
     (if (seq reported)
       1
       (do (println (if file (format ";; no diagnostics for %s" file) ";; no diagnostics"))
