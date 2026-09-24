@@ -4,7 +4,8 @@
   Architecture:
   - Starts clojure-lsp as a subprocess communicating via stdio (JSON-RPC)
   - Listens on a localhost TCP port for client queries
-  - Caches textDocument/publishDiagnostics notifications
+  - Caches textDocument/publishDiagnostics notifications, and lints a single
+    queried file afresh by opening it
   - Translates simple client commands into LSP requests
 
   Files written:
@@ -108,6 +109,10 @@
   "Map of file-uri -> diagnostics vector"
   (atom {}))
 
+(def ^:private diagnostics-waiters
+  "Map of file-uri -> promise delivered by the next publishDiagnostics for it."
+  (atom {}))
+
 (def ^:private lsp-alive?
   "False once the reader loop has seen clojure-lsp close its stream.
 
@@ -135,8 +140,13 @@
 ;; LSP Process Management
 ;; ============================================================================
 
-(defn file->uri [path]
-  (str (.toURI (io/file path))))
+(defn file->uri
+  "The URI clojure-lsp uses for path.
+
+  Path.toUri rather than File.toURI: the latter writes `file:/a` where clojure-lsp
+  writes `file:///a`, and diagnostics are looked up by that string."
+  [path]
+  (str (.toUri (fs/path path))))
 
 (defn uri->file
   "Turn an LSP location URI into a readable path.
@@ -245,9 +255,10 @@
                   (swap! pending-requests dissoc (:id msg)))
 
                 (= (:method msg) "textDocument/publishDiagnostics")
-                (swap! diagnostics-cache assoc
-                       (get-in msg [:params :uri])
-                       (get-in msg [:params :diagnostics]))
+                (let [{:keys [uri diagnostics]} (:params msg)]
+                  (swap! diagnostics-cache assoc uri diagnostics)
+                  (when-let [p (get @diagnostics-waiters uri)]
+                    (deliver p diagnostics)))
 
                 :else nil)
               (recur)))))
@@ -288,14 +299,42 @@
 ;; Client Command Handlers
 ;; ============================================================================
 
+(defn- lint-file!
+  "Diagnostics for file as it is on disk now.
+
+  The file is opened in clojure-lsp and its fresh publishDiagnostics awaited,
+  because the cache holds what clojure-lsp saw at startup: the bridge does not
+  watch files, so a file edited since would be reported with its old, possibly
+  empty, diagnostics."
+  [lsp-out file & {:keys [timeout-ms] :or {timeout-ms 30000}}]
+  (when-not @lsp-alive?
+    (throw (ex-info "clojure-lsp is no longer running; restart the bridge with `clj-skill lsp stop` then retry"
+                    {:file file})))
+  (let [uri (file->uri file)
+        p (promise)]
+    (swap! diagnostics-waiters assoc uri p)
+    (try
+      (write-lsp-message lsp-out (make-lsp-notification
+                                  "textDocument/didOpen"
+                                  {:textDocument {:uri uri :languageId "clojure"
+                                                  :version 1 :text (slurp file)}}))
+      (let [result (deref p timeout-ms ::timeout)]
+        (when (= ::timeout result)
+          (throw (ex-info (format "clojure-lsp published no diagnostics for %s within %dms" file timeout-ms)
+                          {:file file})))
+        result)
+      (finally
+        (swap! diagnostics-waiters dissoc uri)
+        (write-lsp-message lsp-out (make-lsp-notification
+                                    "textDocument/didClose"
+                                    {:textDocument {:uri uri}}))))))
+
 (defn handle-diagnostics
-  "Return cached diagnostics, optionally filtered by file."
-  [{:keys [file]}]
+  "Diagnostics for one file, linted as it is now, or every cached one."
+  [lsp-out {:keys [file]}]
   (if file
-    (let [uri (file->uri file)]
-      {:diagnostics (get @diagnostics-cache uri [])
-       :file file
-       :uri uri})
+    {:diagnostics (lint-file! lsp-out file)
+     :file file}
     {:diagnostics @diagnostics-cache}))
 
 (defn- position-params
@@ -347,7 +386,7 @@
     (case command
       "status" {:status (if @lsp-alive? "running" "lsp-terminated")
                 :diagnostics-count (count @diagnostics-cache)}
-      "diagnostics" (handle-diagnostics request)
+      "diagnostics" (handle-diagnostics lsp-out request)
       "references" (handle-references lsp-out request)
       "definition" (handle-definition lsp-out request)
       "hover" (handle-hover lsp-out request)

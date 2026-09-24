@@ -2,7 +2,8 @@
   "The shapes an agent parses out of `clj-skill lsp`."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [clojure-skill.lsp :as lsp]))
+            [clojure-skill.lsp :as lsp]
+            [clojure-skill.lsp-bridge :as bridge]))
 
 (def ^:private print-diagnostic #'lsp/print-diagnostic)
 (def ^:private uri-key->path #'lsp/uri-key->path)
@@ -26,3 +27,8 @@
             loses the leading directory"
     (is (= "/a/b.clj" (uri-key->path (keyword "file:///a/b.clj"))))
     (is (= "/a/b.clj" (uri-key->path (keyword "file:/a/b.clj"))))))
+
+(deftest a-path-becomes-the-uri-clojure-lsp-publishes-under
+  (testing "diagnostics are looked up by this string, and File.toURI's file:/a
+            never equals clojure-lsp's file:///a"
+    (is (= "file:///a/b.clj" (bridge/file->uri "/a/b.clj")))))

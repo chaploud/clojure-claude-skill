@@ -208,6 +208,10 @@ The bridge starts on first use and is reused. The project root is detected by
 walking up from `--file` to the nearest `deps.edn`/`project.clj`/`bb.edn`/
 `shadow-cljs.edn`, so several projects added with `/add-dir` each get their own.
 
+`diagnostics --file` lints the file as it is now. Without `--file` it reports
+what clojure-lsp saw when the bridge started, so pass `--file` for a file you
+have edited since.
+
 A definition inside a dependency is printed as `/abs/to/foo.jar:inner/ns.clj:LINE:COL`.
 
 The bridge writes its own output to
