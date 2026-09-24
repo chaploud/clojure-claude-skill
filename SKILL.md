@@ -204,7 +204,9 @@ clj-skill lsp definition --file src/my/ns.clj --line 10 --col 5
 clj-skill lsp hover      --file src/my/ns.clj --line 10 --col 5
 ```
 
-The bridge starts on first use and is reused. The project root is detected by
+The bridge starts on first use and is reused; one started by an older clj-skill
+is restarted on the next query. `clj-skill lsp status` reports it and
+`clj-skill lsp stop` stops it. The project root is detected by
 walking up from `--file` to the nearest `deps.edn`/`project.clj`/`bb.edn`/
 `shadow-cljs.edn`, so several projects added with `/add-dir` each get their own.
 

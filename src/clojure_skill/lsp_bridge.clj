@@ -14,10 +14,18 @@
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [clojure.java.io :as io]
-            [clojure.string :as str])
+            [clojure.string :as str]
+            [clojure-skill.tmp :as tmp])
   (:import [java.io OutputStream]
            [java.net ServerSocket Socket InetAddress]
            [java.nio.charset StandardCharsets]))
+
+(def code-version
+  "Hash of this file's source, which is all the code a running bridge executes.
+
+  A bridge outlives the clj-skill that started it, so without this an updated
+  clj-skill keeps talking to a bridge still running the old code."
+  (delay (some-> (io/resource "clojure_skill/lsp_bridge.clj") slurp tmp/sha1)))
 
 ;; ============================================================================
 ;; LSP JSON-RPC Framing
@@ -385,6 +393,7 @@
   (try
     (case command
       "status" {:status (if @lsp-alive? "running" "lsp-terminated")
+                :version @code-version
                 :diagnostics-count (count @diagnostics-cache)}
       "diagnostics" (handle-diagnostics lsp-out request)
       "references" (handle-references lsp-out request)

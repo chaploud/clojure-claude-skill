@@ -10,6 +10,7 @@
             [cheshire.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [clojure-skill.lsp-bridge :as bridge]
             [clojure-skill.tmp :as tmp])
   (:import [java.net Socket]))
 
@@ -178,10 +179,26 @@
           (Thread/sleep start-poll-ms)
           (recur (+ waited start-poll-ms))))))
 
-(defn- ensure!
-  "Start the bridge if it is not up, and abort when it cannot be started, so a
-  query is never run against a bridge that failed to come up."
+(declare send-command stop)
+
+(defn- current-version?
+  "Whether the bridge for root runs the code this clj-skill would start.
+
+  A bridge from before this check answers status without a version, and counts
+  as outdated."
   [root]
+  (= @bridge/code-version
+     (try (:version (send-command root {:command "status"}))
+          (catch Exception _ nil))))
+
+(defn- ensure!
+  "Start the bridge if it is not up or runs outdated code, and abort when it
+  cannot be started, so a query is never run against a bridge that failed to
+  come up."
+  [root]
+  (when (and (reachable? root) (not (current-version? root)))
+    (println ";; the running bridge predates this clj-skill; restarting it")
+    (stop root))
   (when-not (reachable? root)
     (when-not (zero? (start! root))
       (throw (ex-info (str "could not start the clojure-lsp bridge for " root) {:root root})))))
@@ -355,6 +372,8 @@
       (let [resp (send-command root {:command "status"})]
         (println (format ";; bridge %s for %s, %s file(s) with diagnostics"
                          (:status resp) root (:diagnostics-count resp 0)))
+        (when-not (= @bridge/code-version (:version resp))
+          (println ";; it runs code older than this clj-skill; the next query restarts it"))
         (if (= "running" (:status resp)) 0 1))
 
       ;; A bridge with no port file cannot be reached, and the next query would
