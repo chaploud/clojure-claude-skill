@@ -177,3 +177,14 @@
       (spit (str (fs/path dir "a.clj")) "(alpha 1)")
       (is (str/includes? (with-out-str (sexp/find-forms "(_ 1)" [(str dir)] {})) "(alpha 1)"))
       (finally (fs/delete-tree dir)))))
+
+(deftest an-unclosed-form-is-reported-at-its-opener
+  (testing "reading stops at the end of the file, which says nothing about
+            which form lost its closer"
+    (let [file (fs/create-temp-file {:suffix ".clj"})]
+      (try
+        (spit (str file) "(ns a)\n\n(defn f [x]\n  (let [y x]\n    y)\n\n(defn g [] 1)\n")
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                              #"\( opened at line 3, column 1 is not closed; `clj-skill repair .*` can balance it"
+                              (sexp/replace-form (str file) "(defn g &)" {})))
+        (finally (fs/delete-if-exists file))))))

@@ -7,6 +7,7 @@
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
             [clojure.string :as str]
+            [clojure-skill.delimiter-repair :as delimiters]
             [clojure-skill.files :as files]
             [rewrite-clj.node :as n]
             [rewrite-clj.parser :as p]
@@ -212,8 +213,34 @@
     (format "%s:%d:%d: %s" path line col
             (truncate (first-line (n/string (z/node loc))) width))))
 
-(defn- zloc-of-string [source]
-  (z/of-string source {:track-position? true}))
+(defn- describe-delimiter-problem
+  "Where path's delimiters break, and whether `repair` can fix it.
+
+  rewrite-clj reports only where reading stopped, which for a missing closer is
+  the end of the file; the opener that was never closed is what points at the
+  broken form."
+  [path source {:keys [row col message] :as problem}]
+  (let [opened (:edamame/opened-delimiter problem)
+        {orow :row ocol :col} (:edamame/opened-delimiter-loc problem)]
+    (str (if (and (seq opened) orow)
+           (format "%s opened at line %d, column %d is not closed" opened orow ocol)
+           (format "%s at line %d, column %d" message row col))
+         (if (delimiters/fix-delimiters source)
+           (format "; `clj-skill repair %s` can balance it from indentation — check the result" path)
+           "; `clj-skill repair` cannot balance it, fix it by hand"))))
+
+(defn- zloc-of-file
+  "A position-tracking zipper over source, read from path.
+
+  A delimiter error is rethrown naming the unclosed opener, since that — not
+  the end of file where reading gave up — is where the fix goes."
+  [path source]
+  (try
+    (z/of-string source {:track-position? true})
+    (catch Exception e
+      (if-let [problem (delimiters/delimiter-problem source)]
+        (throw (ex-info (describe-delimiter-problem path source problem) {:path path} e))
+        (throw e)))))
 
 ;; ============================================================================
 ;; Commands
@@ -228,7 +255,7 @@
   (let [failures (atom 0)]
     (doseq [path (files/source-files paths)]
       (try
-        (loop [loc (zloc-of-string (slurp path))]
+        (loop [loc (zloc-of-file path (slurp path))]
           (when (and loc (not (z/end? loc)))
             (when-not (z/whitespace-or-comment? loc)
               (let [[line _] (z/position loc)
@@ -240,7 +267,7 @@
         (catch Exception e
           (swap! failures inc)
           (binding [*out* *err*]
-            (println (format "%s: cannot read (%s)" path (ex-message e)))))))
+            (println (format "%s: cannot read: %s" path (ex-message e)))))))
     (if (pos? @failures) 1 0)))
 
 (defn find-forms
@@ -258,11 +285,11 @@
                      allowed (filter (comp allowed str)))
         failures (atom 0)
         hits (for [path candidates
-                   loc (try (scan pattern (zloc-of-string (slurp path)) false)
+                   loc (try (scan pattern (zloc-of-file path (slurp path)) false)
                             (catch Exception e
                               (swap! failures inc)
                               (binding [*out* *err*]
-                                (println (format "%s: cannot read (%s)" path (ex-message e))))
+                                (println (format "%s: cannot read: %s" path (ex-message e))))
                               nil))]
                (describe path loc width))
         shown (vec (take limit hits))]
@@ -286,7 +313,7 @@
     (throw (ex-info (str "no such file: " path) {:path path})))
   (let [pattern (parse-pattern pattern-str)
         source (slurp path)
-        matches (scan pattern (zloc-of-string source) true)]
+        matches (scan pattern (zloc-of-file path source) true)]
     (cond
       (empty? matches)
       (do (binding [*out* *err*]
