@@ -24,7 +24,9 @@
                    "hooks"   [{"type" "command" "command" hook-command}]}]
    "PostToolUse" [{"matcher" "Edit|Write"
                    "hooks"   [{"type" "command" "command" hook-command}]}]
-   "Stop"        [{"hooks"   [{"type" "command" "command" hook-command}]}]})
+   ;; Not Stop: that fires every turn and would drop the REPL session files the
+   ;; commands share with the hook.
+   "SessionEnd"  [{"hooks"   [{"type" "command" "command" hook-command}]}]})
 
 (defn- read-settings []
   (if (fs/exists? *settings-path*)
@@ -57,17 +59,20 @@
        (some ours? (mapcat val (get (read-settings) "hooks")))
        (catch Exception _ false)))))
 
+(defn- without-ours
+  "hooks with our groups removed, and events left empty dropped."
+  [hooks]
+  (reduce-kv (fn [acc event groups]
+               (let [kept (vec (remove ours? groups))]
+                 (cond-> acc (seq kept) (assoc event kept))))
+             {}
+             (or hooks {})))
+
 (defn install-hooks!
-  "Add our hook groups to settings.json, leaving any already there alone."
+  "Register our hook groups, replacing any an older install left under other events."
   []
   (let [settings (read-settings)
-        updated (reduce-kv
-                 (fn [acc event groups]
-                   (if (some ours? (get acc event))
-                     acc
-                     (update acc event (fnil into []) groups)))
-                 (get settings "hooks" {})
-                 (hook-entries))]
+        updated (merge-with into (without-ours (get settings "hooks")) (hook-entries))]
     (write-settings! (assoc settings "hooks" updated))
     (println "hooks registered in" *settings-path*)))
 
@@ -77,12 +82,7 @@
   []
   (when (fs/exists? *settings-path*)
     (let [settings (read-settings)
-          updated (reduce-kv
-                   (fn [acc event groups]
-                     (let [kept (vec (remove ours? groups))]
-                       (cond-> acc (seq kept) (assoc event kept))))
-                   {}
-                   (get settings "hooks" {}))]
+          updated (without-ours (get settings "hooks"))]
       (write-settings!
        (if (seq updated)
          (assoc settings "hooks" updated)

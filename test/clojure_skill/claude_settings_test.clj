@@ -21,7 +21,7 @@
 
 (deftest install-creates-the-file-when-there-is-none
   (let [result (with-settings nil settings/install-hooks!)]
-    (is (= #{"PreToolUse" "PostToolUse" "Stop"} (set (keys (get result "hooks")))))))
+    (is (= #{"PreToolUse" "PostToolUse" "SessionEnd"} (set (keys (get result "hooks")))))))
 
 (deftest install-keeps-unrelated-settings-and-hooks
   (let [result (with-settings
@@ -68,3 +68,12 @@
                                                       "command" "clj-paren-repair-claude-hook --cljfmt"}]}]}}
                    settings/uninstall-hooks!)]
       (is (not (contains? result "hooks"))))))
+
+(deftest install-moves-an-older-stop-hook-to-session-end
+  (let [result (with-settings
+                 {"hooks" {"Stop" [{"hooks" [{"type" "command" "command" "clj-skill hook --cljfmt"}]}
+                                   {"hooks" [{"type" "command" "command" "my-notifier"}]}]}}
+                 settings/install-hooks!)]
+    (is (= [{"hooks" [{"type" "command" "command" "my-notifier"}]}]
+           (get-in result ["hooks" "Stop"])))
+    (is (= 1 (count (get-in result ["hooks" "SessionEnd"]))))))

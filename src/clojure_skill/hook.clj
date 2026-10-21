@@ -1,9 +1,9 @@
 (ns clojure-skill.hook
   "Claude Code hook that keeps delimiters balanced across the agent's edits.
 
-  On PreToolUse it rewrites a Write whose content is unbalanced; on PostToolUse
-  it repairs an Edit in place, restoring the pre-edit backup when the damage
-  cannot be repaired, so the agent never continues from a file it broke."
+  PostToolUse repairs a Write or Edit in place and tells the agent when the file
+  changed; an Edit whose damage cannot be repaired is rolled back to its
+  pre-edit backup, so the agent never continues from a file it broke."
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [clojure-skill.delimiter-repair :refer [fix-delimiters]]
@@ -63,53 +63,49 @@
 
 (defmethod process-hook :default [_] nil)
 
+(defn- context
+  "A note Claude reads with the tool result, without blocking anything."
+  [event text]
+  {:hookSpecificOutput {:hookEventName event :additionalContext text}})
+
+;; A Write that can be balanced goes through as written and is repaired on disk
+;; by PostToolUse. Rewriting it here would need permissionDecision "allow",
+;; which skips the user's permission prompt.
 (defmethod process-hook ["PreToolUse" "Write"]
   [{:keys [tool_input]}]
   (let [{:keys [file_path content]} tool_input]
-    (when (clojure-file? file_path)
-      (let [fixed (fix-delimiters content)]
-        (cond
-          (nil? fixed)
-          {:hookSpecificOutput
-           {:hookEventName "PreToolUse"
-            :permissionDecision "deny"
-            :permissionDecisionReason "Delimiter errors found and could not be auto-fixed"}}
-
-          (not= fixed content)
-          {:hookSpecificOutput
-           {:hookEventName "PreToolUse"
-            :permissionDecision "allow"
-            :updatedInput {:file_path file_path :content fixed}}})))))
+    (when (and (clojure-file? file_path) (nil? (fix-delimiters content)))
+      {:hookSpecificOutput
+       {:hookEventName "PreToolUse"
+        :permissionDecision "deny"
+        :permissionDecisionReason "Delimiter errors found and could not be auto-fixed"}})))
 
 (defmethod process-hook ["PreToolUse" "Edit"]
   [{:keys [tool_input session_id]}]
   (let [{:keys [file_path]} tool_input]
     (when (clojure-file? file_path)
-      (timbre/debug "PreEdit: clojure" file_path)
-
-      ;; Only create backup if revert is enabled
       (when *enable-revert*
         (try
           (backup-file file_path session_id)
           nil
           (catch Exception e
-            ;; Say so now: without a backup, a PostToolUse repair failure cannot
-            ;; roll the file back, and the agent needs to know that before it edits.
             (timbre/error "could not back up" file_path ":" (ex-message e))
-            {:hookSpecificOutput
-             {:hookEventName "PreToolUse"
-              :permissionDecision "allow"
-              :permissionDecisionReason
-              (str "Could not back up " file_path
-                   ", so an unfixable delimiter error cannot be rolled back: "
-                   (ex-message e))}}))))))
+            (context "PreToolUse"
+                     (str "Could not back up " file_path
+                          ", so an unfixable delimiter error cannot be rolled back: "
+                          (ex-message e)))))))))
+
+(defn- rebalanced [file-path]
+  (str "Delimiters in " file-path " were rebalanced from indentation, so the file "
+       "differs from what you wrote. Re-read it before editing it again."))
 
 (defmethod process-hook ["PostToolUse" "Write"]
   [{:keys [tool_input tool_response]}]
   (let [{:keys [file_path]} tool_input]
-    (when (and (clojure-file? file_path) tool_response *enable-cljfmt*)
-      (repair/repair-file! file_path {:format? true})
-      nil)))
+    (when (and (clojure-file? file_path) tool_response)
+      (let [{:keys [delimiter-fixed]} (repair/repair-file! file_path {:format? *enable-cljfmt*})]
+        (when delimiter-fixed
+          (context "PostToolUse" (rebalanced file_path)))))))
 
 (defn- blocked
   "A PostToolUse block telling the agent what happened to its edit."
@@ -124,9 +120,10 @@
     (when (and (clojure-file? file_path) tool_response)
       (let [backup (tmp/backup-path {:session-id session_id} file_path)
             had-backup? (fs/exists? backup)
-            {:keys [success fault message]} (repair/repair-file! file_path {:format? *enable-cljfmt*})]
+            {:keys [success fault message delimiter-fixed]} (repair/repair-file! file_path {:format? *enable-cljfmt*})]
         (try
           (cond
+            (and success delimiter-fixed) (context "PostToolUse" (rebalanced file_path))
             success nil
 
             ;; An unexpected failure — an unreadable file, a formatter crash — is
@@ -154,23 +151,9 @@
             (when (and success had-backup?)
               (delete-backup backup))))))))
 
-(defmethod process-hook ["PreToolUse" "mcp__morph-mcp__edit_file"]
-  [input]
-  (let [path (get-in input [:tool_input :path])]
-    (process-hook (-> input
-                      (assoc :tool_name "Edit")
-                      (assoc-in [:tool_input :file_path] path)))))
-
-(defmethod process-hook ["PostToolUse" "mcp__morph-mcp__edit_file"]
-  [input]
-  (let [path (get-in input [:tool_input :path])]
-    (process-hook (-> input
-                      (assoc :tool_name "Edit")
-                      (assoc-in [:tool_input :file_path] path)))))
-
-(defmethod process-hook ["Stop" nil]
+(defmethod process-hook ["SessionEnd" nil]
   [{:keys [session_id]}]
-  (timbre/info "Stop: cleaning up session" session_id)
+  (timbre/info "SessionEnd: cleaning up session" session_id)
   (try
     (let [report (tmp/cleanup-session! {:session-id session_id})]
       (timbre/info "  Cleanup attempted for session IDs:" (:attempted report))
