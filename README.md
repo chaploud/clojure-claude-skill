@@ -61,6 +61,11 @@ EOF
 clj-skill repair src/my/ns.clj           # balance delimiters and format
 ```
 
+`repair` formats only where a cljfmt config file (`.cljfmt.edn`, `cljfmt.edn`)
+applies, so a project on cljstyle or on no formatter is not rewritten wholesale.
+To have it format a project that has no config, add `.cljfmt.edn` containing
+`{}`. `clj-skill doctor` says which applies in the current directory.
+
 `outline` turns a 2000-line file into 40 lines the agent can read a range out of.
 `replace` swaps one whole top-level form and leaves every other byte alone; it
 refuses to write unless the pattern matches exactly one form.
@@ -115,9 +120,11 @@ and works on code that was never evaluated.
 bb install-hooks
 ```
 
-Registers hooks so unbalanced delimiters are repaired on every Write and Edit,
-and an Edit that cannot be repaired is rolled back instead of left broken. Off by
-default; `bb uninstall-hooks` removes it.
+Registers hooks so unbalanced delimiters are repaired on every Write and Edit
+(and the file formatted, under the same cljfmt-config rule as `repair`), and an
+Edit that cannot be repaired is rolled back instead of left broken. When a file
+is changed this way, the agent is told to re-read it. Off by default;
+`bb uninstall-hooks` removes it.
 
 ## Development
 

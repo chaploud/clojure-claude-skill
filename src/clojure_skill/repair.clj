@@ -30,7 +30,8 @@
                   balanced)]
        {:text text
         :delimiter-fixed (not= balanced source)
-        :formatted (not= text balanced)}))))
+        :formatted (not= text balanced)
+        :format-config? (some? config)}))))
 
 (defn repair-file!
   "Repair and format path in place.
@@ -43,7 +44,7 @@
   ([path opts]
    (try
      (let [source (slurp path :encoding "UTF-8")]
-       (if-let [{:keys [text delimiter-fixed formatted]}
+       (if-let [{:keys [text delimiter-fixed formatted format-config?]}
                 (repair-string source (assoc opts :dir (fs/parent path)))]
          (do
            (when (not= text source)
@@ -51,6 +52,7 @@
            {:success true
             :delimiter-fixed delimiter-fixed
             :formatted formatted
+            :format-config? format-config?
             :message (cond delimiter-fixed "delimiters repaired"
                            formatted "formatted"
                            :else "no changes needed")})
@@ -82,9 +84,11 @@
     (do (binding [*out* *err*] (println (str path ": not a Clojure file"))) 1)
 
     :else
-    (let [{:keys [success delimiter-fixed formatted message]} (repair-file! path)
+    (let [{:keys [success delimiter-fixed formatted format-config? message]} (repair-file! path)
           tags (remove nil? [(when delimiter-fixed "delimiter-fixed")
-                             (when formatted "formatted")])]
+                             (when formatted "formatted")
+                             (when (and success (not format-config?))
+                               "not formatted: no cljfmt config applies")])]
       (println (format "%s: %s%s" path message
                        (if (seq tags) (str " [" (str/join ", " tags) "]") "")))
       (if success 0 1))))

@@ -21,7 +21,10 @@
 (deftest a-project-without-a-cljfmt-config-is-not-reformatted
   (testing "it may use cljstyle or no formatter; repair must not rewrite it"
     (let [dir (str (fs/create-temp-dir))]
-      (is (false? (:formatted (repair/repair-string "(defn f [x]\n(+ x 1))" {:dir dir})))))))
+      (is (= {:formatted false :format-config? false}
+             (select-keys (repair/repair-string "(defn f [x]\n(+ x 1))" {:dir dir})
+                          [:formatted :format-config?]))
+          "and says why, so the caller can report it"))))
 
 (deftest formatting-keeps-crlf-line-endings
   (with-cljfmt-project

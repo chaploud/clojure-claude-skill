@@ -7,6 +7,7 @@
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
             [clojure.string :as str]
+            [cljfmt.config :as cljfmt-config]
             [clojure-skill.claude-settings :as settings]
             [clojure-skill.repl :as repl]))
 
@@ -69,6 +70,12 @@
     (println)
     (println "Always available (needs only babashka)")
     (line true "repair / outline / find" "structural read, search and edit")
+    (let [config (cljfmt-config/find-config-file)]
+      (line (some? config) "  formatting (cljfmt)"
+            (if config
+              (str "repair formats with " config)
+              "no cljfmt config here: repair only balances delimiters — add .cljfmt.edn ({}) to format")
+            :optional))
     (line rg? "  find pre-filter (rg)"
           (if rg? "large searches stay fast"
               "searches scan every file — brew install ripgrep")
