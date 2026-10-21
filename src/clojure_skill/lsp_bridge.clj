@@ -37,9 +37,10 @@
   (let [json-str (json/generate-string msg-map)
         bytes (.getBytes json-str StandardCharsets/UTF_8)
         header (str "Content-Length: " (alength bytes) "\r\n\r\n")]
-    (.write out (.getBytes header StandardCharsets/UTF_8))
-    (.write out bytes)
-    (.flush out)))
+    (locking out
+      (.write out (.getBytes header StandardCharsets/UTF_8))
+      (.write out bytes)
+      (.flush out))))
 
 (defn- read-header-line
   "Read one CRLF-terminated header line as a string, or ::eof at end of stream."
