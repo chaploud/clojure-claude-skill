@@ -259,9 +259,24 @@
                            "exactly" (vec vars)}
       :else (throw (ex-info "give namespaces or ns/var names, not both" {})))))
 
+(defn- require-loaded!
+  "Fail unless every namespace targets name is loaded: babashka's nREPL never
+  answers a test query for one that is not, and the session stays busy."
+  [conn targets]
+  (when (seq targets)
+    (let [nss (distinct (map #(first (str/split % #"/" 2)) targets))
+          missing (nc/eval-in-clone conn (format "(some->> '[%s] (remove find-ns) seq (clojure.string/join \", \"))"
+                                                 (str/join " " nss)))]
+      (when missing
+        (let [missing (edn/read-string missing)]
+          (throw (ex-info (format "not loaded: %s — require it first, e.g. clj-skill repl eval \"(require '%s)\""
+                                  missing (first (str/split missing #", ")))
+                          {})))))))
+
 (defn run-tests [opts targets _flags]
   (with-session opts
     (fn [conn session]
+      (require-loaded! conn targets)
       (report-run (send-op! conn session {"op" "test-var-query" "var-query" (test-query targets)})
                   (var-file conn)
                   (if (seq targets)

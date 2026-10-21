@@ -104,11 +104,17 @@
 ;; Asked in a throwaway clone: in the caller's session the probe's compile error
 ;; on Clojure would replace *e, and `cider stacktrace` would report it instead of
 ;; the user's exception. A clone inherits the session's ClojureScript REPL.
-(defn cljs-session? [conn]
+(defn eval-in-clone
+  "The printed value of code evaluated in a throwaway copy of the session, or nil."
+  [conn code]
   (let [probe (assoc conn :session-id (:new-session (send-op conn {"op" "clone"})))]
     (try
-      (boolean (seq (:value (send-op probe {"op" "eval" "code" "*clojurescript-version*"}))))
+      (let [v (last (:value (send-op probe {"op" "eval" "code" code})))]
+        (when-not (contains? #{nil "nil"} v) v))
       (finally (send-op probe {"op" "close"})))))
+
+(defn cljs-session? [conn]
+  (boolean (eval-in-clone conn "*clojurescript-version*")))
 
 ;; The session file is keyed by host:port and shared by every subcommand, which
 ;; is what lets `cider stacktrace` see the exception `repl eval` just raised.

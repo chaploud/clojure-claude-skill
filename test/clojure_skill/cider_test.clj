@@ -128,3 +128,9 @@
       (doseq [op (keys static-alternatives)]
         (is (< 1 (count (re-seq (re-pattern (str "\"" op "\"")) source)))
             (str op " appears only in the fallback table, so nothing sends it"))))))
+
+(deftest a-test-target-whose-namespace-is-not-loaded-fails-before-the-query
+  (testing "babashka never answers test-var-query for it and the session stays busy"
+    (with-redefs [clojure-skill.nrepl-client/eval-in-clone (fn [_ _] "\"demo.nope\"")]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"not loaded: demo.nope — require it first"
+                            (#'cider/require-loaded! {} ["demo.nope/x"]))))))
