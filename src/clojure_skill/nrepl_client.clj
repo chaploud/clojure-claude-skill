@@ -82,9 +82,10 @@
     (with-connection host port 500 #(:sessions (send-op % {"op" "ls-sessions"})))
     (catch Exception _ nil)))
 
-;; Babashka reports a clojure version too, so it is classified as :clj.
+;; Babashka reports a clojure version too, so it is checked first.
 (defn detect-env-type [{:keys [versions]}]
   (cond
+    (contains? versions "babashka") :bb
     (contains? versions "clojure") :clj
     (contains? versions "basilisp") :basilisp
     (contains? versions "sci-nrepl") :scittle
@@ -99,6 +100,15 @@
   (let [resp (send-op conn {"op" "describe"})]
     {:env-type (if (shadow-cljs? conn) :shadow (detect-env-type resp))
      :ops (set (map name (keys (:ops resp))))}))
+
+;; Asked in a throwaway clone: in the caller's session the probe's compile error
+;; on Clojure would replace *e, and `cider stacktrace` would report it instead of
+;; the user's exception. A clone inherits the session's ClojureScript REPL.
+(defn cljs-session? [conn]
+  (let [probe (assoc conn :session-id (:new-session (send-op conn {"op" "clone"})))]
+    (try
+      (boolean (seq (:value (send-op probe {"op" "eval" "code" "*clojurescript-version*"}))))
+      (finally (send-op probe {"op" "close"})))))
 
 ;; The session file is keyed by host:port and shared by every subcommand, which
 ;; is what lets `cider stacktrace` see the exception `repl eval` just raised.

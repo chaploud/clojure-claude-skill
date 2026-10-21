@@ -17,6 +17,7 @@
   (is (= ["2"] (:value (nc/send-op (conn-replying {"id" "x" "value" "1"} {"id" "1" "value" "2" "status" ["done"]})
                                    {"op" "eval" "id" "1"})))))
 
-(deftest babashka-is-classified-as-clojure
-  (is (= :clj (nc/detect-env-type {:versions {"babashka" {} "clojure" {}}})))
+(deftest babashka-is-not-mistaken-for-a-jvm-clojure
+  (is (= :bb (nc/detect-env-type {:versions {"babashka" {} "clojure" {}}})))
+  (is (= :clj (nc/detect-env-type {:versions {"clojure" {} "nrepl" {}}})))
   (is (= :unknown (nc/detect-env-type {:versions {}}))))

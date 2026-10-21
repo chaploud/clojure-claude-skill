@@ -116,14 +116,10 @@
 ;; Evaluation
 ;; ============================================================================
 
-(defn- cljs-mode?
-  "Whether a shadow-cljs session is jacked into a CLJS build, or nil when the
-  probe itself failed. Reporting a failed probe as not-in-CLJS-mode would send
-  the caller to switch a REPL that is already switched."
-  [conn]
-  (try
-    (boolean (seq (:value (nc/send-op conn {"op" "eval" "code" "cljs.user/*clojurescript-version*"}))))
-    (catch Exception _ nil)))
+;; nil when the probe failed: reporting that as not-in-CLJS-mode would send the
+;; caller to switch a REPL that is already switched.
+(defn- cljs-mode? [conn]
+  (try (nc/cljs-session? conn) (catch Exception _ nil)))
 
 (defn- print-shadow-mode [cljs-mode?]
   (println (case cljs-mode?
