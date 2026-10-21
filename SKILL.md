@@ -136,6 +136,27 @@ echo '(defn f [x] (+ x 1' | clj-skill repair # as a filter
 **Do not hand-count parentheses.** If a file has unbalanced delimiters, run
 `clj-skill repair` on it. If that does not fix it, tell the user; do not guess.
 
+## Bulk edits with rewrite-clj
+
+When `replace` is not enough and you write your own codemod with `rewrite-clj.zip`:
+
+- A string literal that spans lines has tag `:multi-line`, not `:token`. Test
+  `(#{:token :multi-line} (z/tag loc))`, or multi-line docstrings are silently skipped
+- A `:comment` node includes its trailing newline, and the indentation before it
+  is a separate `:whitespace` node. Removing only the comment pulls the next line
+  up to that indentation. Remove the preceding whitespace too, then run `cljfmt fix`
+- `def` has a docstring only in `(def name "doc" value)`. In `(def name "text")`
+  the string is the value — check that a form follows it before treating it as a docstring
+- Commit before running it, then read the whole `git diff`. A codemod that only
+  removes code must produce no `+` lines
+
+```clojure
+(defn remove-comment [loc]              ; loc is at a :comment node
+  (let [prev (z/left* loc)]
+    (cond-> (z/remove* loc)
+      (= :whitespace (some-> prev z/tag)) z/remove*)))
+```
+
 ## REPL
 
 **Always use a heredoc** — `zsh` mangles `!` inside a quoted argument.
