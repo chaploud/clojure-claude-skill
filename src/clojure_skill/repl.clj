@@ -134,39 +134,69 @@
     (boolean (seq (:value (nc/send-op conn {"op" "eval" "code" "cljs.user/*clojurescript-version*"}))))
     (catch Exception _ nil)))
 
-(defn- print-messages
-  "Print stdout, stderr and values from an eval, each value followed by a divider
-  naming the namespace and environment it came from."
-  [messages env-type shadow-cljs-mode?]
-  (when (= env-type :shadow)
-    (println (case shadow-cljs-mode?
-               true ";; shadow-cljs repl is in CLJS mode"
-               false (str ";; shadow-cljs repl is NOT in CLJS mode\n"
-                          ";; (shadow/active-builds) lists builds; (shadow/repl <build-id>) jacks in")
-               ";; could not determine whether the shadow-cljs repl is in CLJS mode")))
-  ;; Track whether the server's last output ended a line: shadow-cljs prints its
-  ;; prompt without a trailing newline, which would otherwise run into `=>`.
-  (let [line-open? (volatile! false)]
-    (doseq [msg messages]
-      (doseq [[stream text] [[*out* (:out msg)] [*err* (:err msg)]]
-              :when text]
-        (binding [*out* stream] (print text) (flush))
-        (vreset! line-open? (not (str/ends-with? text "\n"))))
-      (when-let [value (:value msg)]
-        (when @line-open? (println) (vreset! line-open? false))
-        (println (str "=> " value))
-        (println (format "*======== %s | %s ========*" (:ns msg) (name env-type)))
-        (flush)))))
+(defn- print-shadow-mode [cljs-mode?]
+  (println (case cljs-mode?
+             true ";; shadow-cljs repl is in CLJS mode"
+             false (str ";; shadow-cljs repl is NOT in CLJS mode\n"
+                        ";; (shadow/active-builds) lists builds; (shadow/repl <build-id>) jacks in")
+             ";; could not determine whether the shadow-cljs repl is in CLJS mode")))
 
 (defn failed-eval? [msg]
   (boolean (or (:ex msg) (some #{"eval-error"} (:status msg)))))
 
+(def default-max-output 50000)
+
+(defn print-messages
+  "Stops reading once timed-out? is set, so a form that keeps printing after the
+  interrupt cannot hold the command past its deadline."
+  [messages env-type max-output timed-out?]
+  (let [budget (volatile! (if (pos? max-output) max-output Long/MAX_VALUE))
+        dropped (volatile! 0)
+        ;; shadow-cljs prints its prompt without a trailing newline, which would
+        ;; otherwise run into `=>`.
+        line-open? (volatile! false)
+        emit! (fn [stream text]
+                (let [shown (subs text 0 (min (count text) @budget))]
+                  (vswap! budget - (count shown))
+                  (vswap! dropped + (- (count text) (count shown)))
+                  (when (seq shown)
+                    (binding [*out* stream] (print shown) (flush))
+                    (vreset! line-open? (not (str/ends-with? shown "\n"))))))
+        result (reduce (fn [acc msg]
+                         (if @timed-out?
+                           (reduced acc)
+                           (do
+                             (doseq [[stream text] [[*out* (:out msg)] [*err* (:err msg)]] :when text]
+                               (emit! stream text))
+                             (when-let [value (:value msg)]
+                               (when @line-open? (println) (vreset! line-open? false))
+                               (emit! *out* (str "=> " value "\n")))
+                             (cond-> acc
+                               (:ns msg) (assoc :ns (:ns msg))
+                               (failed-eval? msg) (assoc :failed? true)
+                               (some #{"interrupted"} (:status msg)) (assoc :interrupted? true)))))
+                       {} messages)]
+    (when @line-open? (println))
+    (when (pos? @dropped)
+      (println (format ";; output truncated: %d more characters not shown (--max-output 0 prints everything)"
+                       @dropped)))
+    (when (:ns result)
+      (println (format "*======== %s | %s ========*" (:ns result) (name env-type))))
+    result))
+
+(defn- timed-out [timeout-ms port]
+  (binding [*out* *err*]
+    (println (format "timed out after %d ms; sent an nREPL interrupt" timeout-ms))
+    (println (format "a form that ignores interrupts keeps the session busy: if the next eval times out too, `clj-skill repl reset -p %s` starts a fresh one"
+                     port)))
+  124)
+
 (defn eval-code
   "Evaluate code on host:port, repairing unbalanced delimiters first.
 
-  On timeout an nREPL :interrupt is sent so a runaway evaluation does not keep
-  the server busy after this process gives up."
-  [{:keys [host port code timeout-ms]}]
+  timeout-ms is a deadline for the whole evaluation, not an idle timeout: a form
+  that keeps printing would otherwise never time out."
+  [{:keys [host port code timeout-ms max-output]}]
   (let [repaired (fix-delimiters code)
         sent (or repaired code)]
     ;; Say so when the code sent differs from the code given: otherwise the
@@ -177,22 +207,31 @@
     (try
       (nc/with-connection host port timeout-ms
         (fn [conn]
-          (let [{:keys [session-id env-type]} (nc/ensure-session conn)
+          (let [{:keys [session-id env-type] :as session} (nc/ensure-session conn)
                 conn (assoc conn :session-id session-id)
-                env-type (or env-type :unknown)
-                shadow-mode? (when (= env-type :shadow) (cljs-mode? conn))
-                eval-id (nc/next-id)]
+                _ (when (= env-type :shadow) (print-shadow-mode (cljs-mode? conn)))
+                eval-id (nc/next-id)
+                interrupt! #(nc/write-bencode-msg (:output conn) {"op" "interrupt"
+                                                                  "session" session-id
+                                                                  "interrupt-id" eval-id})
+                timed-out? (atom false)
+                messages (nc/messages-for-id conn {"op" "eval" "code" sent "id" eval-id})
+                watchdog (future (Thread/sleep (long timeout-ms))
+                                 (reset! timed-out? true)
+                                 (interrupt!))]
             (try
-              (let [messages (nc/messages-for-id conn {"op" "eval" "code" sent "id" eval-id})]
-                (print-messages messages env-type shadow-mode?)
-                (if (some failed-eval? messages) 1 0))
+              (let [{:keys [ns failed? interrupted?]}
+                    (print-messages messages env-type (or max-output default-max-output) timed-out?)]
+                (future-cancel watchdog)
+                (when ns (nc/spit-nrepl-session (assoc session :ns ns) host port))
+                (cond
+                  @timed-out? (timed-out timeout-ms port)
+                  (or failed? interrupted?) 1
+                  :else 0))
               (catch java.net.SocketTimeoutException _
-                (println "\n⚠️  timed out, sending nREPL :interrupt …")
-                (nc/write-bencode-msg (:output conn) {"op" "interrupt"
-                                           "session" session-id
-                                           "interrupt-id" eval-id})
-                (println "✋ evaluation interrupted.")
-                124)))))
+                (interrupt!)
+                (timed-out timeout-ms port))
+              (finally (future-cancel watchdog))))))
       (catch java.net.ConnectException _
         (binding [*out* *err*]
           (println (format "connection refused: %s:%s" host port))
@@ -210,11 +249,25 @@
         1))))
 
 (defn reset-session
-  "Forget the stored session for host:port so the next call clones a fresh one."
+  "Close the stored session on the server, and forget it so the next call clones
+  a fresh one."
   [host port]
-  (nc/delete-nrepl-session host port)
-  (println (format "session reset for %s:%s" host port))
-  0)
+  (let [session-id (:session-id (nc/slurp-nrepl-session host port))]
+    (nc/delete-nrepl-session host port)
+    (cond
+      (nil? session-id)
+      (do (println (format ";; no stored session for %s:%s" host port)) 0)
+
+      (try (nc/with-connection host port 2000
+             #(nc/send-op (assoc % :session-id session-id) {"op" "close"}))
+           (catch Exception _ nil))
+      (do (println (format ";; closed session %s on %s:%s" session-id host port)) 0)
+
+      :else
+      (do (binding [*out* *err*]
+            (println (format "%s:%s did not answer: the stored session was forgotten but not closed on the server"
+                             host port)))
+          1))))
 
 ;; ============================================================================
 ;; Reporting

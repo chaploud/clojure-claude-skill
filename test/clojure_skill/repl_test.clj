@@ -1,5 +1,6 @@
 (ns clojure-skill.repl-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [clojure-skill.repl :as repl]))
 
 (deftest listening-ports-are-read-from-lsof-output
@@ -31,3 +32,25 @@
   (is (repl/failed-eval? {:status ["eval-error" "done"]}))
   (is (not (repl/failed-eval? {:value "1" :ns "user"})))
   (is (not (repl/failed-eval? {:status ["done"]}))))
+
+(deftest output-past-the-cap-is-cut-and-says-how-much-was-dropped
+  (let [out (with-out-str (repl/print-messages [{:out "abcdef"} {:value "123"}] :clj 4 (atom false)))]
+    (is (str/starts-with? out "abcd\n"))
+    (is (not (str/includes? out "123")))
+    (is (str/includes? out "output truncated: 9 more characters"))))
+
+(deftest a-cap-of-zero-prints-everything
+  (is (str/includes? (with-out-str (repl/print-messages [{:out (apply str (repeat 10 "x"))}] :clj 0 (atom false)))
+                     "xxxxxxxxxx")))
+
+(deftest the-namespace-divider-is-printed-once-with-the-final-namespace
+  (let [out (with-out-str (repl/print-messages [{:value "1" :ns "user"} {:value "2" :ns "demo.core"}] :clj 100 (atom false)))]
+    (is (= 1 (count (re-seq #"\*========" out))))
+    (is (str/includes? out "demo.core | clj"))))
+
+(deftest reading-stops-once-the-deadline-has-passed
+  (testing "a form that keeps printing after the interrupt must not hold the command"
+    (let [timed-out? (atom false)
+          msgs (map-indexed (fn [i m] (when (= i 2) (reset! timed-out? true)) m)
+                            (repeat {:out "spam\n"}))]
+      (is (= 2 (count (re-seq #"spam" (with-out-str (repl/print-messages msgs :clj 0 timed-out?)))))))))
