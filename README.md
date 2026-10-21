@@ -114,7 +114,8 @@ clj-skill lsp hover      --file src/my/ns.clj --line 10 --col 5
 
 `cider` answers about what is loaded right now; `lsp` answers from a static index
 and works on code that was never evaluated. Each lsp query first re-reads the
-files changed since the last one, so answers follow your edits; an empty answer
+files changed since the last one, so answers follow your edits (after a branch
+switch it re-indexes from scratch, which is faster than re-reading); an empty answer
 names the `rg` command that cross-checks it. The bridge that keeps clojure-lsp
 running exits after 30 minutes without a query.
 

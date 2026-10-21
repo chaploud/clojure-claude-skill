@@ -321,15 +321,20 @@
 (def ^:private sync-budget-ms 20000)
 (def ^:private sync-batch 20)
 
+;; Measured on ~1800 files: re-reading runs at ~20 files/s, indexing from
+;; scratch at ~40 files/s. Past this many changes (a branch switch) a fresh
+;; index is faster and answers in one wait instead of several stale ones.
+(def reindex-threshold 400)
+
 (defn- sync-sources!
   "Bring clojure-lsp's index up to date with the source files changed, added or
   deleted since it last read them.
 
   Files are re-read in small batches, each recorded as soon as it is done, and
-  only for sync-budget-ms: after a branch switch thousands of files change, and
-  opening them all at once backs clojure-lsp up for minutes. What is left is
-  reported as pending and re-read by the next query. A batch clojure-lsp does
-  not finish is reported as failed rather than retried forever."
+  only for sync-budget-ms; what is left is reported as pending and re-read by
+  the next query. A batch clojure-lsp does not finish is reported as failed
+  rather than retried forever. Past reindex-threshold changes nothing is
+  re-read: the caller restarts the bridge instead."
   [lsp-out]
   (locking source-mtimes
     (let [seen @source-mtimes
@@ -337,26 +342,29 @@
           changed (for [[f t] now :when (not= t (get seen f))] f)
           deleted (remove now (keys seen))
           deadline (+ (System/currentTimeMillis) sync-budget-ms)]
-      (when (seq deleted)
-        (write-lsp-message lsp-out (make-lsp-notification
-                                    "workspace/didChangeWatchedFiles"
-                                    {:changes (for [f deleted] {:uri (file->uri f) :type 3})}))
-        (swap! source-mtimes #(apply dissoc % deleted)))
-      (loop [batches (partition-all sync-batch changed)
-             result {:synced (count deleted) :failed 0 :pending 0}]
-        (cond
-          (empty? batches) result
+      (if (> (count changed) reindex-threshold)
+        {:reindex (count changed)}
+        (do
+          (when (seq deleted)
+            (write-lsp-message lsp-out (make-lsp-notification
+                                        "workspace/didChangeWatchedFiles"
+                                        {:changes (for [f deleted] {:uri (file->uri f) :type 3})}))
+            (swap! source-mtimes #(apply dissoc % deleted)))
+          (loop [batches (partition-all sync-batch changed)
+                 result {:synced (count deleted) :failed 0 :pending 0}]
+            (cond
+              (empty? batches) result
 
-          (> (System/currentTimeMillis) deadline)
-          (assoc result :pending (count (apply concat batches)))
+              (> (System/currentTimeMillis) deadline)
+              (assoc result :pending (count (apply concat batches)))
 
-          :else
-          (let [batch (first batches)
-                ok? (try (lint-files! lsp-out batch) true
-                         (catch clojure.lang.ExceptionInfo _ false))]
-            (swap! source-mtimes merge (select-keys now batch))
-            (recur (rest batches)
-                   (update result (if ok? :synced :failed) + (count batch)))))))))
+              :else
+              (let [batch (first batches)
+                    ok? (try (lint-files! lsp-out batch) true
+                             (catch clojure.lang.ExceptionInfo _ false))]
+                (swap! source-mtimes merge (select-keys now batch))
+                (recur (rest batches)
+                       (update result (if ok? :synced :failed) + (count batch)))))))))))
 
 (defn- record-sources!
   "Remember the sources as clojure-lsp indexed them. A file modified after

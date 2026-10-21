@@ -64,3 +64,15 @@
       (is (nil? (lsp/symbol-at text 1)))
       (is (nil? (lsp/symbol-at text 6)))
       (is (nil? (lsp/symbol-at text 99))))))
+
+(deftest a-branch-switch-reindexes-instead-of-answering-stale
+  (testing "re-reading thousands of files one by one takes several stale answers"
+    (let [calls (atom [])
+          replies (atom [{:sync {:reindex 1700}} {:sync {:synced 0} :references []}])]
+      (with-redefs [clojure-skill.lsp/ensure! (fn [_] (swap! calls conj :ensure))
+                    clojure-skill.lsp/stop! (fn [_] (swap! calls conj :stop))
+                    clojure-skill.lsp/send-command (fn [_ _] (swap! calls conj :send)
+                                                     (let [r (first @replies)] (swap! replies rest) r))]
+        (let [resp (with-out-str (is (= [] (:references (#'clojure-skill.lsp/query "/r" {:command "references"})))))]
+          (is (re-find #"1700 files changed" resp))
+          (is (= [:ensure :send :stop :ensure :send] @calls)))))))

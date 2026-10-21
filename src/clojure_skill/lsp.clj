@@ -207,6 +207,13 @@
   [root command-map]
   (ensure! root)
   (let [resp (send-command root command-map)
+        resp (if-let [n (get-in resp [:sync :reindex])]
+               (do (println (format ";; %d files changed since the index was built (a branch switch?) — indexing again from scratch, which is faster than re-reading them" n))
+                   (flush)
+                   (stop! root)
+                   (ensure! root)
+                   (send-command root command-map))
+               resp)
         {:keys [synced pending failed] :or {synced 0 pending 0 failed 0}} (:sync resp)]
     (when (pos? synced)
       (println (format ";; re-read %d changed file(s)" synced)))
