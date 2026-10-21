@@ -1,21 +1,13 @@
 (ns clojure-skill.nrepl-client
-  "nREPL client library based on lazy sequences of messages"
   (:require [babashka.fs :as fs]
             [bencode.core :as b]
             [clojure.edn :as edn]
             [clojure.walk :as walk]
             [clojure-skill.tmp :as tmp]))
 
-;; ============================================================================
-;; Message encoding/decoding
-;; ============================================================================
-
-(defn read-msg
-  "Decode a raw bencode message into a map with keyword keys.
-
-  Only the top-level keys become keywords: op responses nest maps whose keys are
-  data (test namespaces, var names), and callers destructure those with :strs."
-  [msg]
+;; Only the top-level keys become keywords: op responses nest maps whose keys
+;; are data (test namespaces, var names), and callers destructure those with :strs.
+(defn read-msg [msg]
   (reduce-kv (fn [m k v] (assoc m (keyword k) v))
              {}
              (walk/postwalk #(if (bytes? %) (String. ^bytes % "UTF-8") %) msg)))
@@ -26,282 +18,99 @@
 (defn next-id []
   (str (java.util.UUID/randomUUID)))
 
-(defn write-bencode-msg
-  "Write bencode message to output stream and flush"
-  [out msg]
+(defn write-bencode-msg [out msg]
   (b/write-bencode out msg)
   (.flush out))
 
-;; ============================================================================
-;; Lazy sequence API
-;; ============================================================================
-
-(defn message-seq
-  "Lazy sequence of raw bencode messages from an input stream.
-
-  Ends by throwing EOFException when the server closes the connection; callers
-  report that as a protocol or session error rather than as end of input."
-  [in]
-  (repeatedly #(b/read-bencode in)))
-
-(defn decode-messages [msg-seq]
-  (map read-msg msg-seq))
-
-(defn filter-id
-  "Filter messages by message id."
-  [id msg-seq]
-  (filter #(= (:id %) id) msg-seq))
-
-(defn filter-session
-  "Filter messages by session id."
-  [session-id msg-seq]
-  (filter #(= (:session %) session-id) msg-seq))
-
-(defn take-upto
-  "Take elements from coll up to and including the first element
-  where (pred element) is truthy."
-  [pred coll]
+(defn- take-upto [pred coll]
   (lazy-seq
    (when-let [s (seq coll)]
-     (let [x (first s)]
-       (cons x (when-not (pred x)
-                 (take-upto pred (rest s))))))))
+     (cons (first s) (when-not (pred (first s)) (take-upto pred (rest s)))))))
 
-(defn take-until-done
-  "Take messages up to and including first with 'done' status."
-  [msg-seq]
-  (take-upto #(some #{"done"} (:status %)) msg-seq))
+(defn with-connection [host port timeout-ms f]
+  (with-open [s (doto (java.net.Socket.)
+                  (.connect (java.net.InetSocketAddress. host (coerce-long port)) timeout-ms)
+                  (.setSoTimeout timeout-ms))]
+    (f {:host host
+        :port port
+        :output (java.io.BufferedOutputStream. (.getOutputStream s))
+        :input (java.io.PushbackInputStream. (.getInputStream s))})))
 
-;; ============================================================================
-;; Socket and connection management
-;; ============================================================================
+;; Lazy, so an eval's output can be printed as it arrives. Reading past a closed
+;; connection throws EOFException, which callers report as a protocol error.
+(defn messages-for-id [{:keys [input output session-id]} op-map]
+  (let [id (get op-map "id" (next-id))
+        session (get op-map "session" session-id)]
+    (write-bencode-msg output (cond-> (assoc op-map "id" id) session (assoc "session" session)))
+    (->> (repeatedly #(read-msg (b/read-bencode input)))
+         (filter #(and (= id (:id %)) (or (nil? session) (= session (:session %)))))
+         (take-upto #(some #{"done"} (:status %))))))
 
-(defn create-socket
-  "Create and connect a socket with timeout."
-  [host port timeout-ms]
-  (doto (java.net.Socket.)
-    (.connect (java.net.InetSocketAddress. host (coerce-long port)) timeout-ms)
-    (.setSoTimeout timeout-ms)))
-
-(defn with-socket
-  "Execute function f with connected socket and streams.
-  f receives [socket out in] as arguments."
-  [host port timeout-ms f]
-  (with-open [s (create-socket host port timeout-ms)]
-    (let [out (java.io.BufferedOutputStream. (.getOutputStream s))
-          in (java.io.PushbackInputStream. (.getInputStream s))]
-      (f s out in))))
-
-;; ============================================================================
-;; Connection map utilities
-;; ============================================================================
-
-(defn make-connection
-  "Create a connection map from socket and streams.
-  Connection map: {:input :output :host :port :session-id :nrepl-env :socket}"
-  [socket out in host port & {:keys [session-id nrepl-env]}]
-  {:socket socket
-   :input in
-   :output out
-   :host host
-   :port port
-   :session-id session-id
-   :nrepl-env nrepl-env})
-
-;; ============================================================================
-;; Helper functions for collecting messages
-;; ============================================================================
-
-(defn messages-for-id
-  "Send operation and collect all messages for the given id.
-  Returns realized vector of all messages up to 'done' status.
-
-  conn: connection map with :input, :output, and optionally :session-id
-  op-map: operation map (e.g., {'op' 'describe'})
-
-  If op-map does not contain 'id', one will be generated.
-  If op-map does not contain 'session' and conn has :session-id, it will be added."
-  [conn op-map]
-  (let [{:keys [input output session-id]} conn
-        ;; Use provided id or generate new one
-        id (get op-map "id" (next-id))
-        session (get op-map "session" session-id)
-        msg (cond-> (assoc op-map "id" id)
-              session (assoc "session" session))
-        _ (write-bencode-msg output msg)
-        msgs (->> (message-seq input)
-                  (decode-messages)
-                  (filter-id id))]
-    (take-until-done (cond->> msgs
-                       session (filter-session session)))))
-
-(defn merge-response
-  "Combines the provided seq of response messages into a single response map.
-
-   Certain message slots are combined in special ways:
-
-     - only the last :ns is retained
-     - :value is accumulated into an ordered collection
-     - :status and :session are accumulated into a set
-     - string values (associated with e.g. :out and :err) are concatenated"
-  [responses]
+(defn merge-response [responses]
   (reduce
    (fn [m [k v]]
      (case k
        (:id :ns) (assoc m k v)
-       :value (update-in m [k] (fnil conj []) v)
-       :status (update-in m [k] (fnil into #{}) v)
-       :session (update-in m [k] (fnil conj #{}) v)
+       :value (update m k (fnil conj []) v)
+       :status (update m k (fnil into #{}) v)
+       :session (update m k (fnil conj #{}) v)
        (if (string? v)
-         (update-in m [k] #(str % v))
+         (update m k #(str % v))
          (assoc m k v))))
    {} (apply concat responses)))
 
-(defn send-op
-  "Send operation and return merged response.
-
-  conn: connection map
-  op-map: operation map
-
-  Returns merged response map with all accumulated values."
-  [conn op-map]
+(defn send-op [conn op-map]
   (merge-response (messages-for-id conn op-map)))
 
-;; ============================================================================
-;; Session file I/O
-;; ============================================================================
-
-(defn slurp-nrepl-session
-  "Read session data from nrepl session file for given host and port.
-  Returns map with :session-id, :env-type, :host, and :port, or nil if file doesn't exist or on error."
-  [host port]
+(defn slurp-nrepl-session [host port]
   (try
-    (let [ctx {}
-          session-file (tmp/nrepl-target-file ctx {:host host :port port})]
+    (let [session-file (tmp/nrepl-target-file {} {:host host :port port})]
       (when (fs/exists? session-file)
         (edn/read-string (slurp session-file :encoding "UTF-8"))))
-    (catch Exception _
-      nil)))
+    (catch Exception _ nil)))
 
-(defn spit-nrepl-session
-  "Write session data to nrepl session file for given host and port.
-  Takes a map with :session-id and optionally :env-type. Host and port are
-  added to the session data for validation."
-  [session-data host port]
-  (let [ctx {}
-        session-file (tmp/nrepl-target-file ctx {:host host :port port})
-        full-data (assoc session-data :host host :port port)]
-    ;; Ensure parent directories exist
-    (when-let [parent (fs/parent session-file)]
-      (fs/create-dirs parent))
-    (spit session-file (str (pr-str full-data) "\n") :encoding "UTF-8")))
+(defn spit-nrepl-session [session-data host port]
+  (let [session-file (tmp/nrepl-target-file {} {:host host :port port})]
+    (fs/create-dirs (fs/parent session-file))
+    (spit session-file (str (pr-str (assoc session-data :host host :port port)) "\n") :encoding "UTF-8")))
 
-(defn delete-nrepl-session
-  "Delete nrepl session file for given host and port if it exists."
-  [host port]
-  (let [ctx {}
-        session-file (tmp/nrepl-target-file ctx {:host host :port port})]
-    (fs/delete-if-exists session-file)))
+(defn delete-nrepl-session [host port]
+  (fs/delete-if-exists (tmp/nrepl-target-file {} {:host host :port port})))
 
-;; ============================================================================
-;; Basic nREPL operations
-;; ============================================================================
-
-;; Low-level operations that take a connection map
-
-(defn describe-nrepl*
-  "Get nREPL server description using an existing connection.
-   Returns description map."
-  [conn]
-  (send-op conn {"op" "describe"}))
-
-(defn eval-nrepl*
-  "Evaluate code using an existing connection.
-   Returns the full response map."
-  [conn code]
-  (send-op conn {"op" "eval" "code" code}))
-
-(defn clone-session*
-  "Clone a new session using an existing connection.
-   Returns the response map with :new-session."
-  [conn]
-  (send-op conn {"op" "clone"}))
-
-(defn ls-sessions*
-  "List active sessions using an existing connection.
-   Returns the response map with :sessions."
-  [conn]
-  (send-op conn {"op" "ls-sessions"}))
-
-;; High-level convenience operations that create their own socket
-
-(defn ls-sessions
-  "Get list of active session IDs from nREPL server.
-   Returns nil if unable to connect or on error.
-   Uses a 500ms timeout for connection and read operations."
-  [host port]
+(defn ls-sessions [host port]
   (try
-    (with-socket host port 500
-      (fn [socket out in]
-        (let [conn (make-connection socket out in host port)
-              response (ls-sessions* conn)]
-          (:sessions response))))
-    (catch Exception _
-      nil)))
+    (with-connection host port 500 #(:sessions (send-op % {"op" "ls-sessions"})))
+    (catch Exception _ nil)))
 
-;; ============================================================================
-;; Environment detection and shared sessions
-;; ============================================================================
+;; Babashka reports a clojure version too, so it is classified as :clj.
+(defn detect-env-type [{:keys [versions]}]
+  (cond
+    (contains? versions "clojure") :clj
+    (contains? versions "basilisp") :basilisp
+    (contains? versions "sci-nrepl") :scittle
+    :else :unknown))
 
-(defn detect-env-type
-  "Classify an nREPL server from its describe response.
-
-  Always returns a keyword — :clj, :bb, :basilisp, :scittle or :unknown — so
-  callers can name it without guarding for nil."
-  [describe-response]
-  (let [versions (:versions describe-response)]
-    (cond
-      (or (get versions :clojure) (get versions "clojure")) :clj
-      (or (get versions :babashka) (get versions "babashka")) :bb
-      (or (get versions :basilisp) (get versions "basilisp")) :basilisp
-      (or (get versions :sci-nrepl) (get versions "sci-nrepl")) :scittle
-      :else :unknown)))
-
-(defn shadow-cljs?
-  "Whether the server is shadow-cljs, detected from the namespace it evaluates in."
-  [conn]
+(defn- shadow-cljs? [conn]
   (try
-    (= "shadow.user" (:ns (eval-nrepl* conn "1")))
+    (= "shadow.user" (:ns (send-op conn {"op" "eval" "code" "1"})))
     (catch Exception _ false)))
 
-(defn describe-session
-  "Describe the server and return {:env-type :ops}, where :ops is the set of op
-   names it supports."
-  [conn]
-  (let [resp (describe-nrepl* conn)
-        base (detect-env-type resp)]
-    {:env-type (if (shadow-cljs? conn) :shadow base)
+(defn describe-session [conn]
+  (let [resp (send-op conn {"op" "describe"})]
+    {:env-type (if (shadow-cljs? conn) :shadow (detect-env-type resp))
      :ops (set (map name (keys (:ops resp))))}))
 
-(defn ensure-session
-  "Return session data for conn, reusing the stored session when the server still
-   knows it and cloning a fresh one otherwise.
-
-   The session file is keyed by host:port and shared by every subcommand, which
-   is what lets `cider stacktrace` see the exception `repl eval` just raised.
-
-   Returns {:session-id :env-type :ops}."
-  [conn]
-  (let [{:keys [host port]} conn
-        stored (slurp-nrepl-session host port)
+;; The session file is keyed by host:port and shared by every subcommand, which
+;; is what lets `cider stacktrace` see the exception `repl eval` just raised.
+(defn ensure-session [{:keys [host port] :as conn}]
+  (let [stored (slurp-nrepl-session host port)
         stored-id (:session-id stored)
-        active (when stored-id (:sessions (ls-sessions* conn)))]
+        active (when stored-id (:sessions (send-op conn {"op" "ls-sessions"})))]
     (if (and stored-id (some #{stored-id} active) (:ops stored))
       stored
       (do
         (when stored-id (delete-nrepl-session host port))
-        (let [session-id (:new-session (clone-session* conn))
-              data (merge {:session-id session-id} (describe-session conn))]
+        (let [data (merge {:session-id (:new-session (send-op conn {"op" "clone"}))}
+                          (describe-session conn))]
           (spit-nrepl-session data host port)
           data)))))
-

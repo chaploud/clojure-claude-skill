@@ -34,11 +34,10 @@
 (defn with-session
   "Connect to host:port, ensure the shared session, and call f with the
   session-bound connection and the session data."
-  [{:keys [host port timeout-ms] :or {timeout-ms 60000}} f]
-  (nc/with-socket host (nc/coerce-long port) timeout-ms
-    (fn [socket out in]
-      (let [conn (nc/make-connection socket out in host port)
-            session (nc/ensure-session conn)]
+  [{:keys [host port timeout-ms]} f]
+  (nc/with-connection host port timeout-ms
+    (fn [conn]
+      (let [session (nc/ensure-session conn)]
         (f (assoc conn :session-id (:session-id session)) session)))))
 
 (def ^:private error-statuses

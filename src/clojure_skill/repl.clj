@@ -87,20 +87,19 @@
   "Describe the nREPL server on port, or mark it invalid when it does not answer."
   [host port source current-dir]
   (try
-    (nc/with-socket host port probe-timeout-ms
-      (fn [socket out in]
-        (let [conn (nc/make-connection socket out in host port)]
-          (if (:sessions (nc/ls-sessions* conn))
-            (let [{:keys [env-type ops]} (nc/describe-session conn)
-                  expr (get project-dir-expr env-type (:default project-dir-expr))
-                  project-dir (some-> (last (:value (nc/eval-nrepl* conn expr)))
-                                      (str/replace #"^\"|\"$" ""))]
-              {:host host :port port :source source :valid true
-               :env-type env-type
-               :cider? (contains? ops "fn-refs")
-               :project-dir project-dir
-               :matches-cwd (= project-dir current-dir)})
-            {:host host :port port :source source :valid false}))))
+    (nc/with-connection host port probe-timeout-ms
+      (fn [conn]
+        (if (:sessions (nc/send-op conn {"op" "ls-sessions"}))
+          (let [{:keys [env-type ops]} (nc/describe-session conn)
+                expr (get project-dir-expr env-type (:default project-dir-expr))
+                project-dir (some-> (last (:value (nc/send-op conn {"op" "eval" "code" expr})))
+                                    (str/replace #"^\"|\"$" ""))]
+            {:host host :port port :source source :valid true
+             :env-type env-type
+             :cider? (contains? ops "fn-refs")
+             :project-dir project-dir
+             :matches-cwd (= project-dir current-dir)})
+          {:host host :port port :source source :valid false})))
     (catch Exception e
       {:host host :port port :source source :valid false :error (ex-message e)})))
 
@@ -132,7 +131,7 @@
   the caller to switch a REPL that is already switched."
   [conn]
   (try
-    (boolean (seq (:value (nc/eval-nrepl* conn "cljs.user/*clojurescript-version*"))))
+    (boolean (seq (:value (nc/send-op conn {"op" "eval" "code" "cljs.user/*clojurescript-version*"}))))
     (catch Exception _ nil)))
 
 (defn- print-messages
@@ -164,7 +163,7 @@
 
   On timeout an nREPL :interrupt is sent so a runaway evaluation does not keep
   the server busy after this process gives up."
-  [{:keys [host port code timeout-ms] :or {timeout-ms 120000}}]
+  [{:keys [host port code timeout-ms]}]
   (let [repaired (fix-delimiters code)
         sent (or repaired code)]
     ;; Say so when the code sent differs from the code given: otherwise the
@@ -173,10 +172,9 @@
       (println ";; delimiters repaired before eval:")
       (println sent))
     (try
-      (nc/with-socket host (nc/coerce-long port) timeout-ms
-        (fn [socket out in]
-          (let [conn (nc/make-connection socket out in host port)
-                {:keys [session-id env-type]} (nc/ensure-session conn)
+      (nc/with-connection host port timeout-ms
+        (fn [conn]
+          (let [{:keys [session-id env-type]} (nc/ensure-session conn)
                 conn (assoc conn :session-id session-id)
                 env-type (or env-type :unknown)
                 shadow-mode? (when (= env-type :shadow) (cljs-mode? conn))
@@ -187,7 +185,7 @@
               0
               (catch java.net.SocketTimeoutException _
                 (println "\n⚠️  timed out, sending nREPL :interrupt …")
-                (nc/write-bencode-msg out {"op" "interrupt"
+                (nc/write-bencode-msg (:output conn) {"op" "interrupt"
                                            "session" session-id
                                            "interrupt-id" eval-id})
                 (println "✋ evaluation interrupted.")
