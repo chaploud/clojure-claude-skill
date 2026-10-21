@@ -86,14 +86,22 @@ A pattern is a Clojure form in which:
 
 Everything else matches exactly as written:
 
-- collection type counts — `(a b)` does not match `[a b]`
+- collection type counts — `(a b)` does not match `[a b]`; a list pattern also
+  matches `#(...)`, so `(assoc _ :id &)` finds `#(assoc % :id 1)`
 - arity is exact without a trailing `&` — `(inc _)` matches `(inc 1)`, not `(inc 1 2)`
 - collections match in written order — `{:a 1 :b 2}` does not match `{:b 2 :a 1}`
 - `'x` and `(quote x)` are different forms and do not match each other
 - metadata is seen through — `(defn foo &)` matches `(defn ^:private foo [] 1)`
+- `#_` forms are skipped; `(comment …)` blocks are searched
 
-Prints `path:line:col: <first line of the match>`. Defaults to 50 matches;
-raise it with `--limit`.
+Prints `path:line:col: <first line of the match>`. Stops after 50 matches
+(`--limit N`) without reading later files. A keyword pattern works as is
+(`find :status src`); a pattern starting with `-` needs `--` before it.
+
+Directories are walked by extension, plus extensionless `bb` scripts. Skipped
+below the directory you name: `node_modules target build out .git .cpcache
+.shadow-cljs .lsp .clj-kondo .dart_tool .cljd`, and any directory with its own
+`.git` (a worktree or submodule) — name it explicitly to search it.
 
 Use `rg` when you are looking for a name or a string. Use `find` when the
 *shape* is the question and no substring identifies it:
@@ -122,9 +130,10 @@ Reads the new form from stdin and swaps it in, leaving every other byte of the
 file — comments, blank lines, indentation of neighbouring forms — untouched.
 
 It **refuses to write** unless the pattern matches exactly one top-level form,
-and lists the candidates when it matches several. Prefer this over `Edit` for
-whole-function rewrites: it cannot mismatch on whitespace and cannot unbalance
-the file. Use `--dry-run` to see the effect first.
+and lists the candidates — or, when only nested forms match, where they are.
+Prefer this over `Edit` for whole-function rewrites: it cannot mismatch on
+whitespace and cannot unbalance the file. `--dry-run` reports which form would
+change without writing.
 
 ### repair — fix delimiters
 
@@ -134,37 +143,12 @@ echo '(defn f [x] (+ x 1' | clj-skill repair # as a filter
 ```
 
 **Do not hand-count parentheses.** If a file has unbalanced delimiters, run
-`clj-skill repair` on it. If that does not fix it, tell the user; do not guess.
+`clj-skill repair` on it. It infers missing closers from indentation, so re-read
+the form it fixed. If it cannot balance the file, tell the user; do not guess.
+It also formats the file, but only when a cljfmt config (`.cljfmt.edn` …)
+applies to it — a project on another formatter is left alone.
 
-## Bulk edits with rewrite-clj
-
-When `replace` is not enough and you write your own codemod with `rewrite-clj.zip`:
-
-- A string literal that spans lines has tag `:multi-line`, not `:token`. Test
-  `(#{:token :multi-line} (z/tag loc))`, or multi-line docstrings are silently skipped
-- `z/next` and `z/right` skip comments, so `z/find` / `z/find-tag` moved by them
-  never reach one, and `z/of-string` starts past any leading comments. To visit
-  comments, start from `(z/leftmost* (z/of-string s))` and move with `z/next*`
-- A `:comment` node includes its trailing newline. `z/remove` also removes the
-  indentation around it; `z/remove*` does not. For a comment at the end of a line
-  `z/remove` still joins the next line onto it — use the helper below
-- `def` has a docstring only in `(def name "doc" value)`. In `(def name "text")`
-  the string is the value — check that a form follows it before treating it as a docstring
-- Commit before running it, then read the whole `git diff`. Removing an
-  end-of-line comment rewrites the line, so check a removal-only codemod with
-  `git diff --word-diff=porcelain | grep '^+[^+]'`, which must print nothing
-
-```clojure
-(require '[rewrite-clj.zip :as z] '[rewrite-clj.node :as n])
-
-(defn remove-comment [loc]              ; loc is at a :comment node
-  (let [before (->> (iterate z/left* (z/left* loc))
-                    (drop-while #(= :whitespace (some-> % z/tag)))
-                    first)]
-    (if (contains? #{:newline :comment nil} (some-> before z/tag))
-      (z/remove loc)                    ; on its own line
-      (-> loc (z/replace* (n/newlines 1)) z/left* z/remove*))))
-```
+For a codemod beyond `replace`, read `references/rewrite-clj-codemods.md` first.
 
 ## REPL
 
