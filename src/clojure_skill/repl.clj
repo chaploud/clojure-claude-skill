@@ -158,6 +158,9 @@
         (println (format "*======== %s | %s ========*" (:ns msg) (name env-type)))
         (flush)))))
 
+(defn failed-eval? [msg]
+  (boolean (or (:ex msg) (some #{"eval-error"} (:status msg)))))
+
 (defn eval-code
   "Evaluate code on host:port, repairing unbalanced delimiters first.
 
@@ -180,9 +183,9 @@
                 shadow-mode? (when (= env-type :shadow) (cljs-mode? conn))
                 eval-id (nc/next-id)]
             (try
-              (-> (nc/messages-for-id conn {"op" "eval" "code" sent "id" eval-id})
-                  (print-messages env-type shadow-mode?))
-              0
+              (let [messages (nc/messages-for-id conn {"op" "eval" "code" sent "id" eval-id})]
+                (print-messages messages env-type shadow-mode?)
+                (if (some failed-eval? messages) 1 0))
               (catch java.net.SocketTimeoutException _
                 (println "\n⚠️  timed out, sending nREPL :interrupt …")
                 (nc/write-bencode-msg (:output conn) {"op" "interrupt"

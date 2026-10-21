@@ -25,3 +25,9 @@
 (deftest no-output-yields-no-ports
   (is (nil? (repl/parse-lsof-ports nil)))
   (is (empty? (repl/parse-lsof-ports ""))))
+
+(deftest an-exception-in-any-form-fails-the-eval
+  (is (repl/failed-eval? {:ex "class java.lang.ArithmeticException" :status ["eval-error"]}))
+  (is (repl/failed-eval? {:status ["eval-error" "done"]}))
+  (is (not (repl/failed-eval? {:value "1" :ns "user"})))
+  (is (not (repl/failed-eval? {:status ["done"]}))))
