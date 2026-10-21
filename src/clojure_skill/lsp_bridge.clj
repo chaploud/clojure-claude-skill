@@ -312,6 +312,12 @@
   "Modification time of every source file as clojure-lsp last read it."
   (atom {}))
 
+(def ^:private failed-mtimes
+  "Modification time of each file clojure-lsp did not finish re-reading. It is
+  reported on every answer until the file changes again, and only then retried:
+  retrying every query would cost a batch timeout each time."
+  (atom {}))
+
 (defn- scan-sources [paths]
   (into {} (for [dir paths
                  :when (fs/directory? dir)
@@ -339,7 +345,8 @@
   (locking source-mtimes
     (let [seen @source-mtimes
           now (scan-sources @source-paths)
-          changed (for [[f t] now :when (not= t (get seen f))] f)
+          stuck (count (for [[f t] now :when (and (not= t (get seen f)) (= t (@failed-mtimes f)))] f))
+          changed (for [[f t] now :when (and (not= t (get seen f)) (not= t (@failed-mtimes f)))] f)
           deleted (remove now (keys seen))
           deadline (+ (System/currentTimeMillis) sync-budget-ms)]
       (if (> (count changed) reindex-threshold)
@@ -351,7 +358,7 @@
                                         {:changes (for [f deleted] {:uri (file->uri f) :type 3})}))
             (swap! source-mtimes #(apply dissoc % deleted)))
           (loop [batches (partition-all sync-batch changed)
-                 result {:synced (count deleted) :failed 0 :pending 0}]
+                 result {:synced (count deleted) :failed stuck :pending 0}]
             (cond
               (empty? batches) result
 
@@ -362,7 +369,10 @@
               (let [batch (first batches)
                     ok? (try (lint-files! lsp-out batch) true
                              (catch clojure.lang.ExceptionInfo _ false))]
-                (swap! source-mtimes merge (select-keys now batch))
+                (if ok?
+                  (do (swap! source-mtimes merge (select-keys now batch))
+                      (swap! failed-mtimes #(apply dissoc % batch)))
+                  (swap! failed-mtimes merge (select-keys now batch)))
                 (recur (rest batches)
                        (update result (if ok? :synced :failed) + (count batch)))))))))))
 

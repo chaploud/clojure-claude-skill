@@ -219,9 +219,12 @@
       (println (format ";; re-read %d changed file(s)" synced)))
     (if (pos? (+ pending failed))
       (do (binding [*out* *err*]
-            (println (format "%d changed file(s) were not re-read%s; this answer may be stale — run it again"
-                             (+ pending failed)
-                             (if (pos? failed) (format " (clojure-lsp did not finish %d)" failed) ""))))
+            (when (pos? pending)
+              (println (format "%d changed file(s) were not re-read in time; this answer may be stale — run it again" pending)))
+            (when (pos? failed)
+              (println (format (str "clojure-lsp did not finish re-reading %d changed file(s), so this answer may be stale."
+                                    " They are retried once they change again; `clj-skill lsp stop` re-indexes now, and %s has why.")
+                               failed (bridge/log-file root)))))
           (assoc resp :stale true))
       resp)))
 

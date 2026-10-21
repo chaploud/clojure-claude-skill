@@ -215,8 +215,9 @@ clj-skill lsp hover      --file src/my/ns.clj --line 10 --col 5
   line is an error, not an empty answer. The output starts with `;; symbol: X`
 - Every query first re-reads files changed since the last one (`;; re-read N
   changed file(s)`). Past 400 changed files (a branch switch) it indexes again
-  from scratch instead, which is faster. If re-reading cannot catch up in 20 s it
-  still answers, says the answer may be stale, and exits 1 — run it again
+  from scratch instead, which is faster. If re-reading cannot catch up in 20 s, or
+  clojure-lsp fails on a file, it still answers, says the answer may be stale and
+  why, and exits 1 — on every query until it is resolved
 - An empty answer comes with the `rg` command that cross-checks it. Run that
   before deleting or renaming anything
 - references/definition print `path:line:col: [definition] <source line>`. A

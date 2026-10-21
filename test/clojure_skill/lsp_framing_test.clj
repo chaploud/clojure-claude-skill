@@ -70,3 +70,24 @@
     (let [in (ByteArrayInputStream. (.toByteArray out))]
       (is (= (set (range n))
              (set (map (fn [_] (:id (bridge/read-lsp-message in))) (range n))))))))
+
+(deftest a-file-clojure-lsp-did-not-finish-stays-reported-until-it-changes
+  (testing "recording it as re-read would let every later answer come from the old index silently"
+    (let [mtimes (atom {"a.clj" 2})
+          linted (atom [])
+          fail? (atom true)]
+      (reset! @#'bridge/source-paths ["src"])
+      (reset! @#'bridge/source-mtimes {"a.clj" 1})
+      (reset! @#'bridge/failed-mtimes {})
+      (with-redefs [bridge/scan-sources (fn [_] @mtimes)
+                    bridge/lint-files! (fn [_ files]
+                                         (swap! linted conj files)
+                                         (when @fail? (throw (ex-info "did not finish" {}))))]
+        (let [sync! #(#'bridge/sync-sources! nil)]
+          (is (= 1 (:failed (sync!))))
+          (is (= 1 (:failed (sync!))) "still reported on the next query")
+          (is (= 1 (count @linted)) "but not retried at the same version")
+          (reset! fail? false)
+          (reset! mtimes {"a.clj" 3})
+          (is (= {:synced 1 :failed 0 :pending 0} (sync!)) "a new version is re-read")
+          (is (= {:synced 0 :failed 0 :pending 0} (sync!))))))))
