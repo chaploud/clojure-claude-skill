@@ -46,7 +46,7 @@ REPL (needs a running nREPL server)
   repl ports                         nREPL servers on this machine
   repl connected                     servers this session already holds a session on
   repl eval [CODE]                   evaluate CODE, or stdin; state persists between calls
-  repl reset                         drop the stored session for --port
+  repl reset                         close the stored session for --port
 
 Runtime queries (needs the cider-nrepl middleware)
   cider ops                          ops this server supports
@@ -55,7 +55,7 @@ Runtime queries (needs the cider-nrepl middleware)
   cider deps SYM                     loaded functions that SYM calls
   cider apropos PATTERN              loaded vars whose name matches
   cider ns-vars NS                   public vars of a loaded namespace
-  cider test [NS...]                 run tests, report only failures
+  cider test [NS... | NS/VAR...]     run tests, report only failures
   cider retest                       re-run what failed last time
   cider stacktrace                   last exception, project frames only (--all for every frame)
   cider inspect CODE                 evaluate and page the value instead of printing all of it
@@ -80,7 +80,8 @@ Options
       --no-prefilter scan every file instead of narrowing with ripgrep (find)
       --dry-run      report the edit without writing it (replace)
       --all          every stack frame, not only project ones (cider stacktrace)
-      --file, --line, --col, --project-root   position for lsp queries
+      --width N      truncate each printed form (outline 100, find 120)
+      --file, --line, --col, --project-root   position for lsp queries (--col on a symbol)
 
 Line and column numbers are 1-based everywhere, matching editors and ripgrep.")
 

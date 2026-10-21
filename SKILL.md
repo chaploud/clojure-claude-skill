@@ -2,7 +2,7 @@
 name: clojure-skills
 description: >-
   Clojure/ClojureScript/ClojureDart development skill. Activates when
-  working with .clj, .cljs, .cljc, .cljd, .edn, .bb files. Provides
+  working with .clj, .cljs, .cljc, .cljd, .edn, .bb, .lpy files. Provides
   structural search and editing of S-expressions, nREPL evaluation,
   runtime queries via cider-nrepl, and static navigation via clojure-lsp.
 compatibility: >-
@@ -147,7 +147,7 @@ For a codemod beyond `replace`, read `references/rewrite-clj-codemods.md` first.
 
 ## REPL
 
-**Always use a heredoc** — `zsh` mangles `!` inside a quoted argument.
+Pass code in a `<<'EOF'` heredoc, so no shell rewrites `!`, `$` or quotes in it.
 
 ```bash
 clj-skill repl eval -p 7888 <<'EOF'
@@ -156,17 +156,23 @@ clj-skill repl eval -p 7888 <<'EOF'
 EOF
 ```
 
-- `clj-skill repl ports` — servers on this machine, and whether each has cider-nrepl
-- `--port` may be omitted when exactly one discovered server's directory is the
-  working directory; otherwise you are told to pass it
-- State persists between calls, per host:port. Use `:reload` when requiring a
-  namespace you just edited
-- `clj-skill repl reset -p PORT` starts a fresh session
+- `clj-skill repl ports` — nREPL servers on this machine, and which have cider-nrepl
+- `--port` may be omitted when one server runs in this directory or a parent of
+  it (the deepest wins); otherwise you are told to pass it
+- One session per agent session and server, whatever the working directory:
+  `*ns*`, `*1` and `*e` carry over between calls. Calls run one at a time, so
+  parallel calls wait for each other. Use `:reload` for a namespace you just edited
+- Exit 1 when any form throws, so `repl eval "(require 'x-test :reload)" && …`
+  stops on a compile error. `-t MS` is a deadline for the whole eval (default
+  2 min): it interrupts and exits 124; if the next eval times out too, `repl reset`
+- Output is cut after 50000 characters (`--max-output 0` for all of it)
+- Unbalanced code is repaired before it is sent, with a `;; delimiters repaired`
+  note — check that it evaluated what you meant
+- `clj-skill repl reset -p PORT` closes the session; vars already defined stay
 
-A form that switches the REPL's evaluation environment — `(shadow/repl :build)`,
+A form that switches the evaluation environment — `(shadow/repl :build)`,
 `:cljs/quit` — takes effect for the **next** call, not for the rest of the
-heredoc it appears in. nREPL evaluates the whole heredoc as one request, and the
-switch applies to the request after it. Send the switch on its own:
+heredoc: nREPL evaluates the heredoc as one request. Send the switch on its own:
 
 ```bash
 clj-skill repl eval -p 7888 '(shadow/repl :app)'
@@ -176,33 +182,25 @@ clj-skill repl eval -p 7888 '(js/parseInt "42")'
 ## Runtime queries (cider-nrepl)
 
 ```bash
-clj-skill cider info my-fn --ns my.ns        # definition site, arglists, doc
-clj-skill cider refs my-fn --ns my.ns        # who calls it
 clj-skill cider deps my-fn --ns my.ns        # what it calls
 clj-skill cider test my.ns-test              # failures only, with expected/actual
+clj-skill cider test my.ns-test/one-test     # a single test var
 clj-skill cider retest                       # only what failed last time
-clj-skill cider stacktrace                   # last exception, project frames only
-clj-skill cider inspect '(big-thing)'        # paged view instead of the whole value
 clj-skill cider ops                          # what this server supports
 ```
 
-`test` reports only what broke, and exits non-zero when anything did. It can only
-run namespaces the REPL has already loaded, so require the test namespace first:
+`--ns` defaults to the session's current namespace. `refs` and `deps` exit 1
+when SYM does not resolve there, so `;; no callers` means it resolved and
+nothing loaded calls it.
 
-```bash
-clj-skill repl eval -p 7888 "(require 'my.ns-test :reload)"
-clj-skill cider test -p 7888 my.ns-test
-```
+`test` runs only namespaces the REPL has loaded — require the test namespace
+first. It exits 1 when a test fails or when no test ran at all.
 
-`stacktrace` reads the exception raised by the last `repl eval` — the session is
-shared — and prints only frames in project code; pass `--all` for the rest.
+`stacktrace` reads the last exception of the session — every cause, with its
+ex-data — and prints project frames only; `--all` for the rest.
 
-`refs` and `deps` read Clojure vars on the JVM. On a ClojureScript session they
-say so and exit non-zero rather than reporting no callers; use
-`clj-skill lsp references` there.
-
-If the server lacks cider-nrepl, each command says so and names the static
-alternative. `clj-skill cider ops` lists what the server does support.
+On babashka only part of cider is built in (no refs/deps/apropos/ns-vars);
+`cider ops` says what is there.
 
 ## Static navigation (clojure-lsp)
 
@@ -213,34 +211,29 @@ clj-skill lsp definition --file src/my/ns.clj --line 10 --col 5
 clj-skill lsp hover      --file src/my/ns.clj --line 10 --col 5
 ```
 
-The bridge starts on first use and is reused; one started by an older clj-skill
-is restarted on the next query. `clj-skill lsp status` reports it and
-`clj-skill lsp stop` stops it. The project root is detected by
-walking up from `--file` to the nearest `deps.edn`/`project.clj`/`bb.edn`/
-`shadow-cljs.edn`, so several projects added with `/add-dir` each get their own.
+- `--line`/`--col` must be on a symbol; a paren, a blank or a position past the
+  line is an error, not an empty answer. The output starts with `;; symbol: X`
+- Every query first re-reads files changed since the last one (`;; re-read N
+  changed file(s)`). If it cannot catch up in 20 s it still answers, says the
+  answer may be stale, and exits 1 — run it again
+- An empty answer comes with the `rg` command that cross-checks it. Run that
+  before deleting or renaming anything
+- references/definition print `path:line:col: [definition] <source line>`. A
+  location inside a dependency is `/abs/foo.jar:inner/ns.clj:LINE:COL`
+- `diagnostics` starts with a count by severity and exits 1 only for errors.
+  Without `--file` it covers the whole project
+- The root is the nearest `deps.edn`/`project.clj`/`bb.edn`/`shadow-cljs.edn`
+  above `--file`, or above the working directory; with none, pass `--project-root`
 
-`diagnostics --file` lints the file as it is now. Without `--file` it reports
-what clojure-lsp saw when the bridge started, so pass `--file` for a file you
-have edited since.
-
-A definition inside a dependency is printed as `/abs/to/foo.jar:inner/ns.clj:LINE:COL`.
-
-The bridge writes its own output to
-`~/.cache/clj-skill/lsp-bridge/<hash>.log` — read it when a query times out.
-
-The first start on a cold, large project can take minutes while clojure-lsp
-indexes. Run `clj-skill lsp-bridge warm ROOT` ahead of time — at login, or after
-creating a worktree — to do that indexing before it is needed.
+A bridge per project keeps clojure-lsp running between calls and turns, and
+exits after 30 minutes without a query. The first query on a large project waits
+for indexing (minutes when cold); `clj-skill lsp-bridge warm ROOT` does it ahead
+of time. `lsp status` names the log to read when a query times out.
 
 ## Notes
 
-- All variants are supported: `.clj`, `.cljs`, `.cljc`, `.cljd` (ClojureDart),
-  `.edn`, `.bb`, `.lpy`, plus files with a `bb` shebang
-- Reader conditionals, `#js`, `#dart` and other tagged literals are handled
-  throughout — structural commands compare what is written, not what it expands to
-- Automatic paren repair on every Write/Edit is opt-in: `bb install-hooks`
-- A command that could not do its job exits non-zero and says why on stderr.
-  `;; no match` and `;; no references` mean the search ran and found nothing —
-  they are never printed for a search that failed
-- `find` stops at `--limit` matches, so files after that point are not read.
-  When the count matters, raise the limit
+- Non-zero exit means the command could not do its job — or, for `cider test`
+  and `lsp diagnostics`, found a failure or an error. `;; no …` lines mean the
+  search ran and found nothing
+- Options go before positional arguments; a misspelled or misplaced option is
+  an error
