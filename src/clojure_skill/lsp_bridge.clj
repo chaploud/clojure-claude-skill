@@ -1,6 +1,7 @@
 (ns clojure-skill.lsp-bridge
   "A long-lived process per project that keeps clojure-lsp's index warm and
-  answers `clj-skill lsp` queries over a localhost port."
+  answers `clj-skill lsp` queries over a localhost port. Before each query it
+  re-reads the source files changed since the last one."
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [clojure.edn :as edn]
@@ -268,12 +269,18 @@
 
         :else result))))
 
+;; ============================================================================
+;; Keeping clojure-lsp in step with the disk
+;; ============================================================================
+
 (defn- lint-files!
   "Have clojure-lsp re-read files from disk, and return their fresh diagnostics
   by URI.
 
   Opening a file is what makes clojure-lsp re-analyse it, and its
-  publishDiagnostics is the only signal that the analysis finished."
+  publishDiagnostics is the only signal that the analysis finished. The bridge
+  is not a file watcher, so without this every answer comes from the index as it
+  was when the bridge started."
   [lsp-out files & {:keys [timeout-ms] :or {timeout-ms 30000}}]
   (let [uris (mapv file->uri files)
         waiters (into {} (for [uri uris] [uri (promise)]))
@@ -298,6 +305,68 @@
           (write-lsp-message lsp-out (make-lsp-notification
                                       "textDocument/didClose"
                                       {:textDocument {:uri uri}})))))))
+
+(def ^:private source-paths (atom []))
+
+(def ^:private source-mtimes
+  "Modification time of every source file as clojure-lsp last read it."
+  (atom {}))
+
+(defn- scan-sources [paths]
+  (into {} (for [dir paths
+                 :when (fs/directory? dir)
+                 f (fs/glob dir "**.{clj,cljs,cljc,cljd,bb}")]
+             [(str f) (.toMillis (fs/last-modified-time f))])))
+
+(def ^:private sync-budget-ms 20000)
+(def ^:private sync-batch 20)
+
+(defn- sync-sources!
+  "Bring clojure-lsp's index up to date with the source files changed, added or
+  deleted since it last read them.
+
+  Files are re-read in small batches, each recorded as soon as it is done, and
+  only for sync-budget-ms: after a branch switch thousands of files change, and
+  opening them all at once backs clojure-lsp up for minutes. What is left is
+  reported as pending and re-read by the next query. A batch clojure-lsp does
+  not finish is reported as failed rather than retried forever."
+  [lsp-out]
+  (locking source-mtimes
+    (let [seen @source-mtimes
+          now (scan-sources @source-paths)
+          changed (for [[f t] now :when (not= t (get seen f))] f)
+          deleted (remove now (keys seen))
+          deadline (+ (System/currentTimeMillis) sync-budget-ms)]
+      (when (seq deleted)
+        (write-lsp-message lsp-out (make-lsp-notification
+                                    "workspace/didChangeWatchedFiles"
+                                    {:changes (for [f deleted] {:uri (file->uri f) :type 3})}))
+        (swap! source-mtimes #(apply dissoc % deleted)))
+      (loop [batches (partition-all sync-batch changed)
+             result {:synced (count deleted) :failed 0 :pending 0}]
+        (cond
+          (empty? batches) result
+
+          (> (System/currentTimeMillis) deadline)
+          (assoc result :pending (count (apply concat batches)))
+
+          :else
+          (let [batch (first batches)
+                ok? (try (lint-files! lsp-out batch) true
+                         (catch clojure.lang.ExceptionInfo _ false))]
+            (swap! source-mtimes merge (select-keys now batch))
+            (recur (rest batches)
+                   (update result (if ok? :synced :failed) + (count batch)))))))))
+
+(defn- record-sources!
+  "Remember the sources as clojure-lsp indexed them. A file modified after
+  `started-ms` may have been read before the change, so it is left out and the
+  first query re-reads it."
+  [lsp-out started-ms]
+  (reset! source-paths (-> (send-lsp-request! lsp-out "clojure/serverInfo/raw" nil)
+                           (get-in [:result :final-settings :source-paths])))
+  (reset! source-mtimes (into {} (remove (fn [[_ t]] (>= t started-ms))
+                                         (scan-sources @source-paths)))))
 
 ;; ============================================================================
 ;; Client Command Handlers
@@ -359,13 +428,16 @@
       (do
         (when-not @lsp-alive?
           (throw (ex-info "clojure-lsp is no longer running; restart the bridge with `clj-skill lsp stop` then retry" {})))
-        (case command
-          "diagnostics" (handle-diagnostics lsp-out request)
-          "references" (handle-references lsp-out request)
-          "definition" {:definitions (definitions lsp-out request)}
-          "hover" (handle-hover lsp-out request)
-          "stop" {:status "stopping"}
-          {:error (str "unknown command: " command)})))
+        (let [synced (when (#{"diagnostics" "references" "definition" "hover"} command)
+                       (sync-sources! lsp-out))]
+          (assoc (case command
+                   "diagnostics" (handle-diagnostics lsp-out request)
+                   "references" (handle-references lsp-out request)
+                   "definition" {:definitions (definitions lsp-out request)}
+                   "hover" (handle-hover lsp-out request)
+                   "stop" {:status "stopping"}
+                   {:error (str "unknown command: " command)})
+                 :sync synced))))
     (catch Exception e
       {:error (ex-message e)})))
 
@@ -443,13 +515,15 @@
         pid (.pid (java.lang.ProcessHandle/current))]
     (if-not (.tryLock ch)
       (println "another bridge already serves" root)
-      (let [_ (write-state! ch {:pid pid})
+      (let [started-ms (System/currentTimeMillis)
+            _ (write-state! ch {:pid pid})
             _ (println "lsp-bridge indexing" root)
             lsp-process (start-lsp-process root)
             lsp-out (.getOutputStream lsp-process)
             lsp-in (.getInputStream lsp-process)
             _ (initialize-lsp lsp-out lsp-in root)
             _ (start-lsp-reader-loop lsp-in)
+            _ (record-sources! lsp-out started-ms)
             server (ServerSocket. 0 50 (InetAddress/getLoopbackAddress))
             port (.getLocalPort server)]
         (.addShutdownHook (Runtime/getRuntime)

@@ -188,9 +188,23 @@
       (when-not (zero? (start! root))
         (throw (ex-info (str "could not start the clojure-lsp bridge for " root) {:root root}))))))
 
-(defn- query [root command-map]
+(defn- query
+  "Run a command against an up-to-date bridge. The answer carries :stale when
+  some changed files could not be re-read first, and the command then exits
+  non-zero after printing it."
+  [root command-map]
   (ensure! root)
-  (send-command root command-map))
+  (let [resp (send-command root command-map)
+        {:keys [synced pending failed] :or {synced 0 pending 0 failed 0}} (:sync resp)]
+    (when (pos? synced)
+      (println (format ";; re-read %d changed file(s)" synced)))
+    (if (pos? (+ pending failed))
+      (do (binding [*out* *err*]
+            (println (format "%d changed file(s) were not re-read%s; this answer may be stale — run it again"
+                             (+ pending failed)
+                             (if (pos? failed) (format " (clojure-lsp did not finish %d)" failed) ""))))
+          (assoc resp :stale true))
+      resp)))
 
 ;; ============================================================================
 ;; Queries
@@ -238,7 +252,7 @@
     (if (seq reported)
       1
       (do (println (if file (format ";; no diagnostics for %s" file) ";; no diagnostics"))
-          0))))
+          (if (:stale resp) 1 0)))))
 
 (defn- position [{:keys [file line col]}]
   {:file (str (fs/absolutize file))
@@ -255,7 +269,7 @@
     (if (seq (:references resp))
       (print-locations (:references resp))
       (println ";; no references"))
-    0))
+    (if (:stale resp) 1 0)))
 
 (defn definition [root opts]
   (let [pos (position opts)
@@ -263,16 +277,17 @@
     (if (seq (:definitions resp))
       (print-locations (:definitions resp))
       (println ";; definition not found"))
-    0))
+    (if (:stale resp) 1 0)))
 
 (defn hover [root opts]
-  (let [contents (:hover (query root (assoc (position opts) :command "hover")))]
+  (let [resp (query root (assoc (position opts) :command "hover"))
+        contents (:hover resp)]
     (println (cond
                (nil? contents) ";; no hover info"
                (string? contents) contents
                (:value contents) (:value contents)
-               :else (json/generate-string contents {:pretty true}))))
-  0)
+               :else (json/generate-string contents {:pretty true})))
+    (if (:stale resp) 1 0)))
 
 ;; ============================================================================
 ;; Lifecycle commands
