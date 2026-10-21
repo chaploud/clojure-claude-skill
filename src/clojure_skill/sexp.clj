@@ -25,10 +25,6 @@
 ;; so `#?(:clj a)` and `#dart [1]` would compare by an incidental shape instead
 ;; of by what was written. Leaves therefore compare by their printed form, which
 ;; is exactly what the caller typed in the pattern.
-;;
-;; Consequences worth knowing: collections match in written order, so
-;; `{:a 1 :b 2}` does not match `{:b 2 :a 1}`; and `'x` does not match
-;; `(quote x)`, because they are different nodes.
 
 (defn- significant [node]
   (remove #(or (n/whitespace-or-comment? %) (= :uneval (n/tag %))) (n/children node)))
@@ -106,9 +102,7 @@
                       {:source s})))
     [root forms]))
 
-(defn parse-pattern
-  "Parse a search pattern into a node."
-  [s]
+(defn parse-pattern [s]
   (let [[_ forms] (parse-forms s "pattern")]
     (doto (first forms) check-rest-markers!)))
 

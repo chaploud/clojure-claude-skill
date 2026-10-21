@@ -8,7 +8,6 @@
             [clojure.string :as str]))
 
 (def extensions
-  "File extensions this skill treats as Clojure source."
   #{"clj" "cljs" "cljc" "cljd" "bb" "lpy" "edn"})
 
 (def ignored-dirs
@@ -39,14 +38,10 @@
     (str/replace updated #"\r?\n" "\r\n")
     updated))
 
-(defn extension
-  "Lower-cased extension of path, or nil when it has none."
-  [path]
+(defn extension [path]
   (some-> (fs/extension path) str/lower-case))
 
-(defn clojure-file?
-  "Whether path is Clojure source, by extension or Babashka shebang."
-  [path]
+(defn clojure-file? [path]
   (boolean
    (when path
      (or (contains? extensions (extension path))

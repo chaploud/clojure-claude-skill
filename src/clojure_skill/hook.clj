@@ -12,24 +12,13 @@
             [clojure-skill.tmp :as tmp]
             [taoensso.timbre :as timbre]))
 
-;; ============================================================================
-;; Configuration
-;; ============================================================================
-
 (def ^:dynamic *enable-cljfmt* false)
 (def ^:dynamic *enable-revert* true)
 
-;; ============================================================================
-;; Claude Code Hook Functions
-;; ============================================================================
-
-(defn backup-file
-  "Backup file to temp location, returns backup path"
-  [file-path session-id]
+(defn backup-file [file-path session-id]
   (let [ctx {:session-id session-id}
         backup (tmp/backup-path ctx file-path)
         content (slurp file-path :encoding "UTF-8")]
-    ;; Ensure parent directories exist
     (when-let [parent (fs/parent backup)]
       (fs/create-dirs parent))
     (spit backup content :encoding "UTF-8")
@@ -51,11 +40,6 @@
        (catch Exception e
          (timbre/error "could not restore" file-path "from" backup-path ":" (ex-message e))
          false)))))
-
-(defn delete-backup
-  "Delete backup file if it exists"
-  [backup-path]
-  (fs/delete-if-exists backup-path))
 
 (defmulti process-hook
   (fn [hook-input]
@@ -149,7 +133,7 @@
                           "the backup is at " backup)))
           (finally
             (when (and success had-backup?)
-              (delete-backup backup))))))))
+              (fs/delete-if-exists backup))))))))
 
 (defmethod process-hook ["SessionEnd" nil]
   [{:keys [session_id]}]

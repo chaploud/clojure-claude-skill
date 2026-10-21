@@ -90,10 +90,7 @@
       (if success 0 1))))
 
 (defn run
-  "Repair the given files in place, or filter stdin to stdout when none are given.
-
-  Exits 1 if any file failed, so the code stays meaningful however many files
-  were named."
+  "Repair the given files in place, or filter stdin to stdout when none are given."
   [paths]
   (if (empty? paths)
     (run-stdin)
