@@ -9,6 +9,7 @@
             [clojure.string :as str]
             [cljfmt.config :as cljfmt-config]
             [clojure-skill.claude-settings :as settings]
+            [clojure-skill.lsp-bridge :as bridge]
             [clojure-skill.repl :as repl]))
 
 (def ^:private probe-timeout-ms 5000)
@@ -89,9 +90,7 @@
           (if lsp? "diagnostics / references / definition / hover"
               "brew install clojure-lsp/brew/clojure-lsp-native"))
     (when lsp?
-      (line true "  bridge log"
-            (str (fs/path (or (System/getenv "XDG_CACHE_HOME") (fs/path (fs/home) ".cache"))
-                          "clj-skill" "lsp-bridge"))))
+      (line true "  bridge log" (bridge/cache-dir)))
     (line kondo? "  clj-kondo"
           (if kondo? "backs clojure-lsp's analysis" "installed with clojure-lsp")
           :optional)

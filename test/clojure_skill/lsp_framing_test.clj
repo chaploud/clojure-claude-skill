@@ -54,3 +54,19 @@
   (let [in (ByteArrayInputStream.
             (.getBytes "content-length: 8\r\n\r\n{\"id\":1}" StandardCharsets/UTF_8))]
     (is (= {:id 1} (bridge/read-lsp-message in)))))
+
+(deftest messages-written-from-many-threads-stay-framed
+  (let [out (java.io.ByteArrayOutputStream.)
+        slow (proxy [java.io.OutputStream] []
+               (write
+                 ([b] (if (bytes? b)
+                        (do (Thread/sleep 1) (.write out ^bytes b 0 (alength ^bytes b)))
+                        (.write out (int b))))
+                 ([b off len] (Thread/sleep 1) (.write out ^bytes b (int off) (int len))))
+               (flush []))
+        n 50]
+    (run! deref (doall (for [i (range n)]
+                         (future (bridge/write-lsp-message slow {:id i :result "日本語"})))))
+    (let [in (ByteArrayInputStream. (.toByteArray out))]
+      (is (= (set (range n))
+             (set (map (fn [_] (:id (bridge/read-lsp-message in))) (range n))))))))
