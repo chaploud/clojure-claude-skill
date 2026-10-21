@@ -31,6 +31,14 @@
           (boolean (re-matches #"^#!/[^\s]+/(bb|env\s{1,3}bb)(\s.*)?$"
                                (or (first (str/split-lines (String. buf 0 n))) ""))))))))
 
+(defn with-line-endings-of
+  "updated with CRLF restored when source used it. rewrite-clj normalises CRLF
+  to LF, so without this an edit to one form rewrites every line."
+  [source updated]
+  (if (str/includes? source "\r\n")
+    (str/replace updated #"\r?\n" "\r\n")
+    updated))
+
 (defn extension
   "Lower-cased extension of path, or nil when it has none."
   [path]

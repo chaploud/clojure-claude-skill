@@ -1,9 +1,8 @@
 (ns clojure-skill.repair
   "Delimiter repair and formatting for Clojure source, in place or as a filter.
 
-  Formatting goes through cljfmt.core with the project's own configuration
-  loaded, so a file repaired here and a file formatted by the project's cljfmt
-  come out the same."
+  Formatting happens only where a cljfmt config file applies: reformatting a
+  project that uses another formatter, or none, would rewrite most of its files."
   (:require [babashka.fs :as fs]
             [cljfmt.config :as cljfmt-config]
             [cljfmt.core :as cljfmt]
@@ -11,30 +10,23 @@
             [clojure-skill.delimiter-repair :refer [fix-delimiters]]
             [clojure-skill.files :as files]))
 
-(def ^:private config-cache
-  "Loaded cljfmt config per directory. Reading .cljfmt.edn once per directory
-  matters for `repair` over many files; the hook only ever sees one."
-  (atom {}))
-
-(defn config-for
-  "cljfmt configuration for source living in dir."
-  [dir]
-  (let [dir (str (or dir "."))]
-    (or (@config-cache dir)
-        (let [cfg (cljfmt-config/load-config dir)]
-          (swap! config-cache assoc dir cfg)
-          cfg))))
+(def ^:private config-for
+  "cljfmt configuration for source in dir, or nil when no config file applies."
+  (memoize (fn [dir]
+             (some-> (cljfmt-config/find-config-file (str (or dir "."))) str cljfmt-config/load-config))))
 
 (defn repair-string
-  "Repair one piece of source, and format it unless format? is false.
+  "Repair one piece of source, and format it unless format? is false or no
+  cljfmt config applies.
 
   Returns {:text ... :delimiter-fixed ... :formatted ...}, or nil when the
   delimiters cannot be balanced. :dir is where to look for .cljfmt.edn."
   ([source] (repair-string source {}))
   ([source {:keys [dir format?] :or {format? true}}]
    (when-let [balanced (fix-delimiters source)]
-     (let [text (if format?
-                  (cljfmt/reformat-string balanced (config-for dir))
+     (let [config (when format? (config-for dir))
+           text (if config
+                  (files/with-line-endings-of source (cljfmt/reformat-string balanced config))
                   balanced)]
        {:text text
         :delimiter-fixed (not= balanced source)

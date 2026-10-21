@@ -192,23 +192,6 @@
       (catch Exception _ nil))))
 
 ;; ============================================================================
-;; Line endings
-;; ============================================================================
-
-(defn- crlf?
-  "Whether source uses Windows line endings.
-
-  rewrite-clj normalises CRLF to LF, so without restoring them an edit to one
-  form would rewrite every line in the file."
-  [source]
-  (str/includes? source "\r\n"))
-
-(defn- restore-line-endings [source updated]
-  (if (crlf? source)
-    (str/replace updated "\n" "\r\n")
-    updated))
-
-;; ============================================================================
 ;; Output helpers
 ;; ============================================================================
 
@@ -360,7 +343,7 @@
                   loc)
             [line col] (z/position loc)
             old-node (z/node loc)
-            updated (restore-line-endings source (z/root-string (z/replace loc new-node)))]
+            updated (files/with-line-endings-of source (z/root-string (z/replace loc new-node)))]
         ;; Re-parse before writing: a replacement that reads on its own can still
         ;; leave the file unreadable, e.g. an unterminated string.
         (p/parse-string-all updated)
