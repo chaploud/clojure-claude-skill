@@ -20,7 +20,7 @@
   (let [{:keys [text delimiter-fixed]} (repair/repair-string "(defn f [x]\n  (+ x 1")]
     (is (true? delimiter-fixed))
     (is (= "(defn f [x]\n  (+ x 1))" text))
-    (is (not (dr/actual-delimiter-error? text)))))
+    (is (not (dr/delimiter-error? text)))))
 
 (deftest an-unbalanced-string-cannot-be-repaired
   (testing "so the stdin filter exits non-zero and leaves the input alone"

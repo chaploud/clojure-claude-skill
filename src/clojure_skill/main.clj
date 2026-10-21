@@ -12,7 +12,7 @@
    :coerce {:port :long :timeout :long :line :long :col :long
             :limit :long :width :long
             :dry-run :boolean :no-prefilter :boolean :all :boolean
-            :cljfmt :boolean :no-revert :boolean :stats :boolean
+            :cljfmt :boolean :no-revert :boolean
             :log-level :keyword}})
 
 (def help-text

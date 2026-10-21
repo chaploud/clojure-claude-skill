@@ -6,11 +6,9 @@
   cannot be repaired, so the agent never continues from a file it broke."
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
-            [clojure-skill.delimiter-repair
-             :refer [delimiter-error? fix-delimiters actual-delimiter-error?]]
+            [clojure-skill.delimiter-repair :refer [fix-delimiters]]
             [clojure-skill.files :refer [clojure-file?]]
             [clojure-skill.repair :as repair]
-            [clojure-skill.stats :as stats]
             [clojure-skill.tmp :as tmp]
             [taoensso.timbre :as timbre]))
 
@@ -59,21 +57,6 @@
   [backup-path]
   (fs/delete-if-exists backup-path))
 
-(defn fix-and-format-file!
-  "Repair and format a file, recording what happened in the stats log."
-  [file-path stats-event-prefix]
-  (let [before (try (slurp file-path :encoding "UTF-8") (catch Exception _ nil))
-        broken? (and before (actual-delimiter-error? before))]
-    (when broken?
-      (stats/log-event! :delimiter-error stats-event-prefix file-path))
-    (let [result (repair/repair-file! file-path {:format? *enable-cljfmt*})]
-      (stats/log-event! (cond (not (:success result)) :delimiter-fix-failed
-                              (:delimiter-fixed result) :delimiter-fixed
-                              :else :delimiter-ok)
-                        stats-event-prefix file-path)
-      (timbre/debug " " file-path (:message result))
-      result)))
-
 (defmulti process-hook
   (fn [hook-input]
     [(:hook_event_name hook-input) (:tool_name hook-input)]))
@@ -84,34 +67,19 @@
   [{:keys [tool_input]}]
   (let [{:keys [file_path content]} tool_input]
     (when (clojure-file? file_path)
-      (timbre/debug "PreWrite: clojure" file_path)
-      (if (delimiter-error? content)
-        (let [actual-error? (actual-delimiter-error? content)]
-          (when actual-error?
-            (stats/log-event! :delimiter-error "PreToolUse:Write" file_path))
-          (timbre/debug "  Delimiter error detected, attempting fix")
-          (if-let [fixed-content (fix-delimiters content)]
-            (do
-              (when actual-error?
-                (stats/log-event! :delimiter-fixed "PreToolUse:Write" file_path))
-              (timbre/debug "  Fix successful, allowing write with updated content")
-              {:hookSpecificOutput
-               {:hookEventName "PreToolUse"
-                :permissionDecision "allow"
-                :updatedInput {:file_path file_path
-                               :content fixed-content}}})
-            (do
-              (when actual-error?
-                (stats/log-event! :delimiter-fix-failed "PreToolUse:Write" file_path))
-              (timbre/debug "  Fix failed, denying write")
-              {:hookSpecificOutput
-               {:hookEventName "PreToolUse"
-                :permissionDecision "deny"
-                :permissionDecisionReason "Delimiter errors found and could not be auto-fixed"}})))
-        (do
-          (stats/log-event! :delimiter-ok "PreToolUse:Write" file_path)
-          (timbre/debug "  No delimiter errors, allowing write")
-          nil)))))
+      (let [fixed (fix-delimiters content)]
+        (cond
+          (nil? fixed)
+          {:hookSpecificOutput
+           {:hookEventName "PreToolUse"
+            :permissionDecision "deny"
+            :permissionDecisionReason "Delimiter errors found and could not be auto-fixed"}}
+
+          (not= fixed content)
+          {:hookSpecificOutput
+           {:hookEventName "PreToolUse"
+            :permissionDecision "allow"
+            :updatedInput {:file_path file_path :content fixed}}})))))
 
 (defmethod process-hook ["PreToolUse" "Edit"]
   [{:keys [tool_input session_id]}]
@@ -156,7 +124,7 @@
     (when (and (clojure-file? file_path) tool_response)
       (let [backup (tmp/backup-path {:session-id session_id} file_path)
             had-backup? (fs/exists? backup)
-            {:keys [success fault message]} (fix-and-format-file! file_path "PostToolUse:Edit")]
+            {:keys [success fault message]} (repair/repair-file! file_path {:format? *enable-cljfmt*})]
         (try
           (cond
             success nil
@@ -222,18 +190,15 @@
 
   Returns 0 even when nothing matched: a hook that exits non-zero on an event it
   simply does not handle would surface as a tool failure to the agent."
-  [{:keys [cljfmt no-revert stats stats-file log-level log-file]}]
-  (let [log-file (or log-file "./.clojure-skill-hooks.log")
-        stats-file (or stats-file (str (fs/path (fs/home) ".clojure-skill" "stats.log")))]
+  [{:keys [cljfmt no-revert log-level log-file]}]
+  (let [log-file (or log-file "./.clojure-skill-hooks.log")]
     (timbre/set-config!
      {:appenders {:spit (assoc (timbre/spit-appender {:fname log-file})
                                :enabled? (some? log-level)
                                :min-level (or log-level :report)
                                :ns-filter (if log-level {:allow "clojure-skill.*"} {:deny "*"}))}})
     (binding [*enable-cljfmt* (boolean cljfmt)
-              *enable-revert* (not no-revert)
-              stats/*enable-stats* (boolean stats)
-              stats/*stats-file-path* (stats/normalize-stats-path stats-file)]
+              *enable-revert* (not no-revert)]
       (try
         (let [input (slurp *in*)
               _ (timbre/debug "INPUT:" input)
