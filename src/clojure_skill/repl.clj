@@ -42,7 +42,6 @@
 ;; ============================================================================
 
 (def ^:private project-dir-expr
-  "Expression that yields the server's working directory, by environment."
   {:basilisp "(import os)\n(os/getcwd)"
    :default "(System/getProperty \"user.dir\")"})
 
@@ -52,40 +51,29 @@
       (parse-long (str/trim (slurp ".nrepl-port" :encoding "UTF-8"))))
     (catch Exception _ nil)))
 
-(defn parse-lsof-ports
-  "Listening TCP ports in lsof output.
+;; Covers the three address forms lsof prints, `*:7888`, `127.0.0.1:7888` and
+;; `[::1]:7888`: a server bound only to ::1 would otherwise be invisible.
+(defn parse-lsof-ports [lsof-output]
+  (->> (str/split-lines (or lsof-output ""))
+       (filter #(re-find #"(?i)^(java|bb|babashka|clojure|nrepl)\S*\s" %))
+       (keep #(some-> (re-find #"TCP\s+(?:\*|\[[0-9a-fA-F:]*\]|[\d.]+):(\d+)\s+\(LISTEN\)" %)
+                      second parse-long))
+       distinct
+       vec))
 
-  Covers the three address forms lsof prints — `*:7888`, `127.0.0.1:7888` and the
-  bracketed IPv6 `[::1]:7888` — because a server bound only to ::1 would
-  otherwise be invisible to discovery."
-  [lsof-output]
-  (when lsof-output
-    (->> (str/split-lines lsof-output)
-         (keep (fn [line]
-                 (when-let [[_ port] (re-find #"TCP\s+(?:\*|\[[0-9a-fA-F:]*\]|[\d.]+):(\d+)\s+\(LISTEN\)" line)]
-                   (parse-long port))))
-         distinct
-         vec)))
-
-(defn- listening-jvm-ports
-  "Ports that a JVM or Babashka process is listening on, via lsof.
-
-  Returns nil when lsof could not be run at all, which the caller reports
-  separately: a missing lsof and an idle machine lead to different next steps."
-  []
+;; nil when lsof could not run: a missing lsof and an idle machine lead to
+;; different next steps. lsof also exits 1 when nothing is listening.
+(defn- listening-jvm-ports []
   (try
-    (let [{:keys [out]} (process/sh ["sh" "-c" "lsof -nP -iTCP -sTCP:LISTEN | grep -Ei 'java|clojure|babashka|bb|nrepl'"])]
-      (or (parse-lsof-ports out) []))
-    (catch Exception _ nil)))
+    (let [{:keys [exit out err]} (process/sh ["lsof" "-nP" "-iTCP" "-sTCP:LISTEN"])]
+      (when-not (and (pos? exit) (not (str/blank? err)))
+        (parse-lsof-ports out)))
+    (catch java.io.IOException _ nil)))
 
-(def ^:private probe-timeout-ms
-  "How long a candidate port gets to answer. Generous enough that a busy JVM
-  nREPL is not written off as unreachable."
-  1500)
+;; Generous enough that a busy JVM nREPL is not written off as unreachable.
+(def ^:private probe-timeout-ms 1500)
 
-(defn- probe-port
-  "Describe the nREPL server on port, or mark it invalid when it does not answer."
-  [host port source current-dir]
+(defn- probe-port [host port source]
   (try
     (nc/with-connection host port probe-timeout-ms
       (fn [conn]
@@ -97,28 +85,31 @@
             {:host host :port port :source source :valid true
              :env-type env-type
              :cider? (contains? ops "fn-refs")
-             :project-dir project-dir
-             :matches-cwd (= project-dir current-dir)})
+             :project-dir project-dir})
           {:host host :port port :source source :valid false})))
     (catch Exception e
       {:host host :port port :source source :valid false :error (ex-message e)})))
 
-(defn discover
-  "Probe every port that looks like it might host an nREPL server.
+(defn mark-this-project
+  "A server belongs to this directory when it runs in it or in a parent of it;
+  when servers run in several parents, only the deepest does."
+  [servers cwd]
+  (let [contains-cwd? #(and (:project-dir %) (fs/starts-with? cwd (:project-dir %)))
+        deepest (apply max -1 (map (comp count :project-dir) (filter contains-cwd? servers)))]
+    (mapv #(assoc % :matches-cwd (and (contains-cwd? %) (= deepest (count (:project-dir %)))))
+          servers)))
 
-  Candidates come from a .nrepl-port file and from JVM/Babashka processes that
-  lsof reports as listening."
+(defn discover
+  "Candidates come from a .nrepl-port file and from JVM/Babashka processes that
+  lsof reports as listening; all are probed at once, so the wait is one probe."
   []
   (let [port-file-port (read-nrepl-port-file)
-        current-dir (System/getProperty "user.dir")
         lsof-ports (listening-jvm-ports)
-        candidates (distinct (concat (when port-file-port [port-file-port])
-                                     lsof-ports))]
+        candidates (distinct (concat (when port-file-port [port-file-port]) lsof-ports))]
     (with-meta
-      (vec (pmap #(probe-port "localhost" %
-                              (if (= % port-file-port) :nrepl-port-file :lsof)
-                              current-dir)
-                 candidates))
+      (-> (mapv deref (mapv #(future (probe-port "localhost" % (if (= % port-file-port) :nrepl-port-file :lsof)))
+                            candidates))
+          (mark-this-project (System/getProperty "user.dir")))
       {:lsof-available (some? lsof-ports)})))
 
 ;; ============================================================================
@@ -284,20 +275,25 @@
 
 (defn print-ports []
   (let [discovered (discover)
-        {valid true invalid false} (group-by (comp boolean :valid) discovered)]
+        {valid true invalid false} (group-by (comp boolean :valid) discovered)
+        {stale :nrepl-port-file others :lsof} (group-by :source invalid)]
     (if (empty? valid)
-      (println (if (:lsof-available (meta discovered))
-                 ";; no nREPL servers found"
-                 ";; no nREPL servers found — lsof could not be run, so only .nrepl-port was checked"))
+      (println ";; no nREPL servers found")
       (doseq [{:keys [host port env-type cider? project-dir matches-cwd]} valid]
         (println (format "%s:%s (%s%s)%s" host port
-                         (name (or env-type :unknown))
+                         (name env-type)
                          (if cider? ", cider-nrepl" "")
                          (cond
                            matches-cwd "  <- this project"
                            project-dir (str "  " project-dir)
                            :else "")))))
-    (doseq [{:keys [host port error]} invalid]
-      (binding [*out* *err*]
-        (println (format ";; %s:%s did not answer (%s)" host port (or error "no response"))))))
+    (binding [*out* *err*]
+      (when-not (:lsof-available (meta discovered))
+        (println ";; lsof could not be run, so only .nrepl-port was checked"))
+      (doseq [{:keys [port error]} stale]
+        (println (format ";; .nrepl-port names port %s, but no nREPL server answers there (%s)"
+                         port (or error "no response"))))
+      (when (seq others)
+        (println (format ";; %d other listening port(s) are not nREPL servers: %s"
+                         (count others) (str/join ", " (map :port others)))))))
   0)
