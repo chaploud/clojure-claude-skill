@@ -41,3 +41,8 @@
   (is (= "/m 2/x.jar:clojure/core.clj"
          (bridge/uri->file "jar:file:/m%202/x.jar!/clojure/core.clj")))
   (is (= "/a b/c.clj" (uri-key->path (keyword "file:///a%20b/c.clj")))))
+
+(deftest hover-drops-the-clojuredocs-examples-but-keeps-the-source
+  (is (= "sig\n\ndoc\n\n----\n\n*src*"
+         ((var-get #'lsp/without-examples)
+          "sig\n\ndoc\n\n__Examples:__\n\n```clojure\n(str)\n```\n---\nmore\n\n__See also:__\n\nx\n\n----\n\n*src*"))))

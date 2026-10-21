@@ -408,7 +408,8 @@
   (let [resp (send-lsp-request! lsp-out "textDocument/references"
                                 (assoc (position-params request)
                                        :context {:includeDeclaration true}))]
-    {:references (mapv location->result (:result resp))}))
+    {:references (mapv location->result (:result resp))
+     :definitions (definitions lsp-out request)}))
 
 (defn handle-hover [lsp-out request]
   (let [resp (send-lsp-request! lsp-out "textDocument/hover" (position-params request))]

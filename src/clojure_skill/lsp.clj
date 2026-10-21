@@ -241,12 +241,13 @@
 
 (defn diagnostics
   "Print clojure-lsp's diagnostics for one file, or for every file it has
-  analysed.
+  analysed, after a count by severity.
 
-  Exits non-zero when anything was reported, so a caller can branch on it."
+  Exits non-zero only when there is an error: warnings and the info-level
+  \"unused public var\" are reported on almost every file."
   [root {:keys [file]}]
-  (let [resp (query root (cond-> {:command "diagnostics"}
-                           file (assoc :file (str (fs/absolutize file)))))
+  (let [file (some-> file existing-path)
+        resp (query root (cond-> {:command "diagnostics"} file (assoc :file file)))
         by-file (if file
                   {file (:diagnostics resp)}
                   (update-keys (:diagnostics resp) uri-key->path))
@@ -258,13 +259,18 @@
                              (get-in range [:start :line]) (get-in range [:start :character])])
                           (for [[path diags] by-file
                                 d diags]
-                            [path d]))]
+                            [path d]))
+        counts (frequencies (map #(get severities (:severity (second %)) "unknown") reported))]
+    (if (seq reported)
+      (println (format ";; %s in %d file(s)"
+                       (str/join ", " (for [s ["error" "warning" "info" "hint" "unknown"]
+                                            :when (counts s)]
+                                        (str (counts s) " " s)))
+                       (count (distinct (map first reported)))))
+      (println (if file (format ";; no diagnostics for %s" file) ";; no diagnostics")))
     (doseq [[path d] reported]
       (print-diagnostic path d))
-    (if (seq reported)
-      1
-      (do (println (if file (format ";; no diagnostics for %s" file) ";; no diagnostics"))
-          (if (:stale resp) 1 0)))))
+    (if (or (counts "error") (:stale resp)) 1 0)))
 
 (defn symbol-at
   "The symbol whose characters include 1-based col in text, or nil."
@@ -298,9 +304,18 @@
       (println (str ";; symbol: " sym))
       {:file path :line line :col col :symbol sym})))
 
-(defn- print-locations [locations]
-  (doseq [{:keys [file line col]} locations]
-    (println (format "%s:%d:%d" file line col))))
+(defn- source-line [path line]
+  (try
+    (with-open [r (io/reader path)]
+      (some-> (nth (line-seq r) (dec line) nil) str/trim))
+    (catch Exception _ nil)))
+
+(defn- print-locations [locations definitions]
+  (let [definition? (set (map (juxt :file :line :col) definitions))]
+    (doseq [{:keys [file line col] :as loc} locations]
+      (println (str (format "%s:%d:%d:" file line col)
+                    (when (definition? ((juxt :file :line :col) loc)) " [definition]")
+                    (some->> (source-line file line) (str " ")))))))
 
 (defn- print-empty [root sym what]
   (println (str ";; " what))
@@ -310,7 +325,7 @@
   (let [pos (position opts)
         resp (query root (assoc pos :command "references"))]
     (if (seq (:references resp))
-      (print-locations (:references resp))
+      (print-locations (:references resp) (:definitions resp))
       (print-empty root (:symbol pos) "no references"))
     (if (:stale resp) 1 0)))
 
@@ -318,17 +333,23 @@
   (let [pos (position opts)
         resp (query root (assoc pos :command "definition"))]
     (if (seq (:definitions resp))
-      (print-locations (:definitions resp))
+      (print-locations (:definitions resp) nil)
       (print-empty root (:symbol pos) "definition not found"))
     (if (:stale resp) 1 0)))
+
+(defn- without-examples
+  "Hover text without the ClojureDocs examples clojure-lsp appends to core
+  functions, which run to hundreds of lines."
+  [s]
+  (str/replace s #"(?s)\n__Examples:__.*?(?=\n----\n|$)" ""))
 
 (defn hover [root opts]
   (let [resp (query root (assoc (position opts) :command "hover"))
         contents (:hover resp)]
     (println (cond
-               (nil? contents) ";; no hover info"
-               (string? contents) contents
-               (:value contents) (:value contents)
+               (empty? contents) ";; no hover info"
+               (string? contents) (without-examples contents)
+               (:value contents) (without-examples (:value contents))
                :else (json/generate-string contents {:pretty true})))
     (if (:stale resp) 1 0)))
 
