@@ -18,11 +18,6 @@ paths:
   - "**/*.bb"
   - "**/*.lpy"
 user-invocable: false
-hooks:
-  Stop:
-    - hooks:
-        - type: command
-          command: "clj-skill lsp stop 2>/dev/null; true"
 ---
 
 # Clojure Development Skill

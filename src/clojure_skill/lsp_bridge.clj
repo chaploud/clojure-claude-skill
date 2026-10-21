@@ -1,24 +1,18 @@
 (ns clojure-skill.lsp-bridge
-  "TCP bridge server wrapping clojure-lsp in LSP stdio mode.
-
-  Architecture:
-  - Starts clojure-lsp as a subprocess communicating via stdio (JSON-RPC)
-  - Listens on a localhost TCP port for client queries
-  - Caches textDocument/publishDiagnostics notifications, and lints a single
-    queried file afresh by opening it
-  - Translates simple client commands into LSP requests
-
-  Files written:
-  - .lsp/.clj-lsp-bridge.port  — TCP port number
-  - .lsp/.clj-lsp-bridge.pid   — bridge process PID"
+  "A long-lived process per project that keeps clojure-lsp's index warm and
+  answers `clj-skill lsp` queries over a localhost port."
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
+            [clojure.edn :as edn]
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure-skill.tmp :as tmp])
   (:import [java.io OutputStream]
            [java.net ServerSocket Socket InetAddress]
-           [java.nio.charset StandardCharsets]))
+           [java.nio ByteBuffer]
+           [java.nio.channels FileChannel]
+           [java.nio.charset StandardCharsets]
+           [java.nio.file StandardOpenOption]))
 
 (def code-version
   "Hash of this file's source, which is all the code a running bridge executes.
@@ -175,23 +169,18 @@
         "jar:file" (str/replace decoded "!/" ":")))
     uri))
 
-(defn start-lsp-process
-  "Start clojure-lsp as subprocess in stdio mode.
-  Returns process object."
-  [project-root]
-  (let [pb (ProcessBuilder. ["clojure-lsp" "--stdio"])
-        _ (.directory pb (io/file project-root))
-        env (.environment pb)]
-    ;; Don't inherit the parent's CLASSPATH: clojure-lsp resolves its own.
-    (.remove env "CLASSPATH")
-    ;; clojure-lsp's stderr goes to ours rather than to a pipe nobody drains —
-    ;; a full pipe buffer would deadlock the subprocess.
+(defn start-lsp-process [project-root]
+  (let [pb (ProcessBuilder. ["clojure-lsp" "--stdio"])]
+    (.directory pb (io/file project-root))
+    ;; clojure-lsp resolves its own classpath
+    (.remove (.environment pb) "CLASSPATH")
+    ;; a stderr pipe nobody drains fills up and deadlocks clojure-lsp
     (.redirectError pb java.lang.ProcessBuilder$Redirect/INHERIT)
     (.start pb)))
 
 (defn initialize-lsp
-  "Send initialize and initialized to clojure-lsp.
-  Returns the initialize response."
+  "Send initialize and initialized, returning once clojure-lsp has indexed the
+  project."
   [lsp-out lsp-in project-root]
   (let [init-req (make-lsp-request
                   "initialize"
@@ -205,38 +194,26 @@
                      :references {}}}})
         id (:id init-req)]
     (write-lsp-message lsp-out init-req)
-    ;; Read messages until we get the initialize response
     (loop []
       (let [msg (read-lsp-message lsp-in)]
         (cond
           (= ::eof msg) (throw (ex-info "clojure-lsp exited during initialize" {}))
           (= ::malformed msg) (recur)
 
-          ;; Got our response
           (= (:id msg) id)
-          (do
-            ;; Send initialized notification
-            (write-lsp-message lsp-out (make-lsp-notification "initialized" {}))
-            msg)
+          (do (write-lsp-message lsp-out (make-lsp-notification "initialized" {}))
+              msg)
 
-          ;; Cache diagnostics that arrive during init
           (= (:method msg) "textDocument/publishDiagnostics")
-          (let [uri (get-in msg [:params :uri])
-                diags (get-in msg [:params :diagnostics])]
-            (swap! diagnostics-cache assoc uri diags)
+          (let [{:keys [uri diagnostics]} (:params msg)]
+            (swap! diagnostics-cache assoc uri diagnostics)
             (recur))
 
           :else (recur))))))
 
-;; ============================================================================
-;; LSP Message Router (reads from LSP process)
-;; ============================================================================
-
 (defn start-lsp-reader-loop
-  "Background thread that reads messages from clojure-lsp and routes them:
-  - Responses (with :id) -> deliver to pending-requests promise
-  - Diagnostics notifications -> cache
-  - Other notifications -> ignore"
+  "Background thread that delivers responses to their pending requests and
+  caches published diagnostics."
   [lsp-in]
   (future
     (try
@@ -245,7 +222,6 @@
           (cond
             (= ::eof msg) (reset! lsp-alive? false)
 
-            ;; one unreadable message is survivable; keep reading
             (= ::malformed msg) (recur)
 
             :else
@@ -260,9 +236,7 @@
                 (let [{:keys [uri diagnostics]} (:params msg)]
                   (swap! diagnostics-cache assoc uri diagnostics)
                   (when-let [p (get @diagnostics-waiters uri)]
-                    (deliver p diagnostics)))
-
-                :else nil)
+                    (deliver p diagnostics))))
               (recur)))))
       (catch Exception _
         (reset! lsp-alive? false)))))
@@ -270,13 +244,10 @@
 (defn send-lsp-request!
   "Send a request to clojure-lsp and wait for its response.
 
-  Throws rather than returning nil on failure: a timeout, a dead server or a
-  JSON-RPC error would otherwise be indistinguishable from an empty result, and
-  the caller would report \"no references\" for a query that never ran."
+  Throws rather than returning nil on failure: a timeout or a JSON-RPC error
+  would otherwise be indistinguishable from an empty result, and the caller
+  would report \"no references\" for a query that never ran."
   [lsp-out method params & {:keys [timeout-ms] :or {timeout-ms 30000}}]
-  (when-not @lsp-alive?
-    (throw (ex-info "clojure-lsp is no longer running; restart the bridge with `clj-skill lsp stop` then retry"
-                    {:method method})))
   (let [req (make-lsp-request method params)
         id (:id req)
         p (promise)]
@@ -297,45 +268,46 @@
 
         :else result))))
 
+(defn- lint-files!
+  "Have clojure-lsp re-read files from disk, and return their fresh diagnostics
+  by URI.
+
+  Opening a file is what makes clojure-lsp re-analyse it, and its
+  publishDiagnostics is the only signal that the analysis finished."
+  [lsp-out files & {:keys [timeout-ms] :or {timeout-ms 30000}}]
+  (let [uris (mapv file->uri files)
+        waiters (into {} (for [uri uris] [uri (promise)]))
+        deadline (+ (System/currentTimeMillis) timeout-ms)]
+    (swap! diagnostics-waiters merge waiters)
+    (try
+      (doseq [[file uri] (map vector files uris)]
+        (write-lsp-message lsp-out (make-lsp-notification
+                                    "textDocument/didOpen"
+                                    {:textDocument {:uri uri :languageId "clojure"
+                                                    :version 1 :text (slurp file)}})))
+      (into {} (for [[uri p] waiters]
+                 (let [result (deref p (max 0 (- deadline (System/currentTimeMillis))) ::timeout)]
+                   (when (= ::timeout result)
+                     (throw (ex-info (format "clojure-lsp did not re-analyse %s within %dms"
+                                             (uri->file uri) timeout-ms)
+                                     {:uri uri})))
+                   [uri result])))
+      (finally
+        (swap! diagnostics-waiters #(apply dissoc % uris))
+        (doseq [uri uris]
+          (write-lsp-message lsp-out (make-lsp-notification
+                                      "textDocument/didClose"
+                                      {:textDocument {:uri uri}})))))))
+
 ;; ============================================================================
 ;; Client Command Handlers
 ;; ============================================================================
-
-(defn- lint-file!
-  "Diagnostics for file as it is on disk now.
-
-  The file is opened in clojure-lsp and its fresh publishDiagnostics awaited,
-  because the cache holds what clojure-lsp saw at startup: the bridge does not
-  watch files, so a file edited since would be reported with its old, possibly
-  empty, diagnostics."
-  [lsp-out file & {:keys [timeout-ms] :or {timeout-ms 30000}}]
-  (when-not @lsp-alive?
-    (throw (ex-info "clojure-lsp is no longer running; restart the bridge with `clj-skill lsp stop` then retry"
-                    {:file file})))
-  (let [uri (file->uri file)
-        p (promise)]
-    (swap! diagnostics-waiters assoc uri p)
-    (try
-      (write-lsp-message lsp-out (make-lsp-notification
-                                  "textDocument/didOpen"
-                                  {:textDocument {:uri uri :languageId "clojure"
-                                                  :version 1 :text (slurp file)}}))
-      (let [result (deref p timeout-ms ::timeout)]
-        (when (= ::timeout result)
-          (throw (ex-info (format "clojure-lsp published no diagnostics for %s within %dms" file timeout-ms)
-                          {:file file})))
-        result)
-      (finally
-        (swap! diagnostics-waiters dissoc uri)
-        (write-lsp-message lsp-out (make-lsp-notification
-                                    "textDocument/didClose"
-                                    {:textDocument {:uri uri}}))))))
 
 (defn handle-diagnostics
   "Diagnostics for one file, linted as it is now, or every cached one."
   [lsp-out {:keys [file]}]
   (if file
-    {:diagnostics (lint-file! lsp-out file)
+    {:diagnostics (get (lint-files! lsp-out [file]) (file->uri file))
      :file file}
     {:diagnostics @diagnostics-cache}))
 
@@ -344,7 +316,7 @@
 
   Clients speak 1-based line and column, as editors and ripgrep do; LSP counts
   from zero."
-  [file line col]
+  [{:keys [file line col]}]
   {:textDocument {:uri (file->uri file)}
    :position {:line (dec line) :character (dec col)}})
 
@@ -357,146 +329,141 @@
    :end-line (inc (get-in loc [:range :end :line]))
    :end-col (inc (get-in loc [:range :end :character]))})
 
-(defn handle-references
-  "Locations that reference the symbol at the given position."
-  [lsp-out {:keys [file line col]}]
+(defn- definitions [lsp-out request]
+  (let [result (:result (send-lsp-request! lsp-out "textDocument/definition"
+                                           (position-params request)))]
+    ;; clojure-lsp answers with a single location or a vector of them
+    (mapv location->result (if (map? result) [result] result))))
+
+(defn handle-references [lsp-out request]
   (let [resp (send-lsp-request! lsp-out "textDocument/references"
-                                (assoc (position-params file line col)
+                                (assoc (position-params request)
                                        :context {:includeDeclaration true}))]
     {:references (mapv location->result (:result resp))}))
 
-(defn handle-definition
-  "Location the symbol at the given position is defined at."
-  [lsp-out {:keys [file line col]}]
-  (let [result (:result (send-lsp-request! lsp-out "textDocument/definition"
-                                           (position-params file line col)))]
-    ;; clojure-lsp answers with a single location or a vector of them
-    {:definitions (mapv location->result (if (map? result) [result] result))}))
-
-(defn handle-hover
-  "Documentation for the symbol at the given position."
-  [lsp-out {:keys [file line col]}]
-  (let [resp (send-lsp-request! lsp-out "textDocument/hover"
-                                (position-params file line col))]
+(defn handle-hover [lsp-out request]
+  (let [resp (send-lsp-request! lsp-out "textDocument/hover" (position-params request))]
     {:hover (get-in resp [:result :contents])}))
 
 (defn handle-client-command
-  "Dispatch a client command, reporting a failed LSP request as {:error msg}
-  rather than as an empty result."
-  [lsp-out {:keys [command] :as request}]
+  "Dispatch a client command, reporting a failure as {:error msg} rather than
+  as an empty result."
+  [lsp-out root {:keys [command] :as request}]
   (try
-    (case command
-      "status" {:status (if @lsp-alive? "running" "lsp-terminated")
-                :version @code-version
-                :diagnostics-count (count @diagnostics-cache)}
-      "diagnostics" (handle-diagnostics lsp-out request)
-      "references" (handle-references lsp-out request)
-      "definition" (handle-definition lsp-out request)
-      "hover" (handle-hover lsp-out request)
-      "stop" {:status "stopping"}
-      {:error (str "unknown command: " command)})
+    (if (= "status" command)
+      {:status (if @lsp-alive? "running" "lsp-terminated")
+       :root root
+       :pid (.pid (java.lang.ProcessHandle/current))
+       :version @code-version
+       :diagnostics-count (count @diagnostics-cache)}
+      (do
+        (when-not @lsp-alive?
+          (throw (ex-info "clojure-lsp is no longer running; restart the bridge with `clj-skill lsp stop` then retry" {})))
+        (case command
+          "diagnostics" (handle-diagnostics lsp-out request)
+          "references" (handle-references lsp-out request)
+          "definition" {:definitions (definitions lsp-out request)}
+          "hover" (handle-hover lsp-out request)
+          "stop" {:status "stopping"}
+          {:error (str "unknown command: " command)})))
     (catch Exception e
       {:error (ex-message e)})))
 
 ;; ============================================================================
-;; TCP Server for Client Connections
+;; Bridge process
 ;; ============================================================================
 
-(defn handle-client-connection
-  "Handle a single client TCP connection.
-  Reads JSON command, executes, writes JSON response."
-  [lsp-out ^Socket client-socket]
-  (try
-    (with-open [in (io/reader (.getInputStream client-socket))
-                out (io/writer (.getOutputStream client-socket))]
-      (let [line (.readLine in)]
-        (when line
-          (let [request (json/parse-string line true)
-                response (handle-client-command lsp-out request)]
-            (.write out (json/generate-string response))
-            (.write out "\n")
-            (.flush out)))))
-    (catch Exception e
-      (try
-        (with-open [out (io/writer (.getOutputStream client-socket))]
-          (.write out (json/generate-string {:error (.getMessage e)}))
-          (.write out "\n")
-          (.flush out))
-        (catch Exception _ nil)))
-    (finally
-      (.close client-socket))))
+(defn cache-dir []
+  (str (fs/path (or (System/getenv "XDG_CACHE_HOME") (fs/path (fs/home) ".cache"))
+                "clj-skill" "lsp-bridge")))
 
-(defn start-tcp-server
-  "Start TCP server listening on localhost with random port.
-  Returns [server-socket port]."
-  []
-  (let [server (ServerSocket. 0 50 (InetAddress/getByName "127.0.0.1"))
-        port (.getLocalPort server)]
-    [server port]))
+(defn- cache-file [root ext]
+  (str (fs/path (cache-dir) (str (tmp/sha1 (str root)) ext))))
 
-;; ============================================================================
-;; PID/Port File Management
-;; ============================================================================
+(defn log-file
+  "Where the bridge writes its output. Kept outside the project, where a new file
+  would show up as untracked in every repo that ignores only .lsp/.cache."
+  [root]
+  (cache-file root ".log"))
 
-(defn lsp-dir [project-root]
-  (str (fs/path project-root ".lsp")))
+(defn state-file
+  "Locked by the bridge for root for as long as it runs, and holding
+  {:pid … :port …} once it listens. The OS releases the lock however the bridge
+  dies, so a second bridge for the same root can never start beside it."
+  [root]
+  (cache-file root ".edn"))
 
-(defn pid-file [project-root]
-  (str (fs/path (lsp-dir project-root) ".clj-lsp-bridge.pid")))
+(defn read-state [root]
+  (try (edn/read-string (slurp (state-file root))) (catch Exception _ nil)))
 
-(defn port-file [project-root]
-  (str (fs/path (lsp-dir project-root) ".clj-lsp-bridge.port")))
+(def idle-exit-ms
+  "A bridge nobody has queried for this long exits, releasing clojure-lsp's
+  memory; the next query starts a new one."
+  (* 30 60 1000))
 
-(defn write-pid-port-files!
-  "Write PID and port files to .lsp/ directory."
-  [project-root port]
-  (let [dir (lsp-dir project-root)]
-    (fs/create-dirs dir)
-    (spit (pid-file project-root) (str (.pid (java.lang.ProcessHandle/current))))
-    (spit (port-file project-root) (str port))))
+(def ^:private last-request-ms (atom (System/currentTimeMillis)))
 
-(defn cleanup-pid-port-files!
-  "Remove PID and port files."
-  [project-root]
-  (fs/delete-if-exists (pid-file project-root))
-  (fs/delete-if-exists (port-file project-root)))
+(defn- write-state! [^FileChannel ch state]
+  (.truncate ch 0)
+  (.write ch (ByteBuffer/wrap (.getBytes (pr-str state) StandardCharsets/UTF_8)) 0))
 
-(defn read-bridge-pid
-  "Read bridge PID from file. Returns nil if not found."
-  [project-root]
-  (try
-    (when (fs/exists? (pid-file project-root))
-      (parse-long (str/trim (slurp (pid-file project-root)))))
-    (catch Exception _ nil)))
+(defn- exit-when-abandoned!
+  "Exit once nobody has queried for idle-exit-ms, or the project or the state
+  file no longer leads clients here."
+  [root port]
+  (future
+    (loop []
+      (Thread/sleep (min 60000 idle-exit-ms))
+      (if (or (> (- (System/currentTimeMillis) @last-request-ms) idle-exit-ms)
+              (not (fs/directory? root))
+              (not= port (:port (read-state root))))
+        (System/exit 0)
+        (recur)))))
 
-(defn read-bridge-port
-  "Read bridge port from file. Returns nil if not found."
-  [project-root]
-  (try
-    (when (fs/exists? (port-file project-root))
-      (parse-long (str/trim (slurp (port-file project-root)))))
-    (catch Exception _ nil)))
+(defn- handle-client-connection [lsp-out root ^Socket client]
+  (with-open [client client
+              in (io/reader (.getInputStream client))
+              out (io/writer (.getOutputStream client))]
+    (when-let [line (.readLine in)]
+      (reset! last-request-ms (System/currentTimeMillis))
+      (let [request (try (json/parse-string line true) (catch Exception _ {}))]
+        (.write out (json/generate-string (handle-client-command lsp-out root request)))
+        (.write out "\n")
+        (.flush out)
+        (when (= "stop" (:command request))
+          (System/exit 0))))))
 
-;; ============================================================================
-;; Bridge Stop
-;; ============================================================================
-
-(defn stop-bridge
-  "Stop a running bridge by PID."
-  [project-root]
-  (when-let [pid (read-bridge-pid project-root)]
-    (try
-      (when-let [ph (java.lang.ProcessHandle/of pid)]
-        (when-let [handle (.orElse ph nil)]
-          (.destroy handle)
-          (println (str "Stopped bridge (PID " pid ")"))))
-      (catch Exception e
-        (println (str "Warning: could not stop PID " pid ": " (.getMessage e)))))
-    (cleanup-pid-port-files! project-root)))
-
-;; ============================================================================
-;; Cache Warm (one-shot, no TCP server)
-;; ============================================================================
+(defn run-bridge
+  "Serve clojure-lsp's answers for root on a localhost port, unless another
+  bridge already holds root's state file."
+  [root]
+  (fs/create-dirs (cache-dir))
+  (let [ch (FileChannel/open (fs/path (state-file root))
+                             (into-array [StandardOpenOption/CREATE StandardOpenOption/WRITE]))
+        pid (.pid (java.lang.ProcessHandle/current))]
+    (if-not (.tryLock ch)
+      (println "another bridge already serves" root)
+      (let [_ (write-state! ch {:pid pid})
+            _ (println "lsp-bridge indexing" root)
+            lsp-process (start-lsp-process root)
+            lsp-out (.getOutputStream lsp-process)
+            lsp-in (.getInputStream lsp-process)
+            _ (initialize-lsp lsp-out lsp-in root)
+            _ (start-lsp-reader-loop lsp-in)
+            server (ServerSocket. 0 50 (InetAddress/getLoopbackAddress))
+            port (.getLocalPort server)]
+        (.addShutdownHook (Runtime/getRuntime)
+                          (Thread. (fn []
+                                     (try (write-state! ch {}) (catch Exception _ nil))
+                                     (.destroy lsp-process))))
+        (write-state! ch {:pid pid :port port})
+        (println "lsp-bridge listening on 127.0.0.1:" port)
+        (exit-when-abandoned! root port)
+        (loop []
+          (let [client (.accept server)]
+            (.setSoTimeout client 10000)
+            (future (handle-client-connection lsp-out root client)))
+          (recur))))))
 
 (defn warm-cache
   "Run a one-shot full-deps clojure-lsp stdio session to persist a
@@ -508,14 +475,12 @@
   this ahead of time (at login, or after creating a worktree) is what makes the
   first bridge or editor start fast."
   [project-root]
-  (let [project-root (or project-root (System/getProperty "user.dir"))
-        lsp-process (start-lsp-process project-root)
+  (let [lsp-process (start-lsp-process project-root)
         lsp-out (.getOutputStream lsp-process)
         lsp-in (.getInputStream lsp-process)]
     (println (str "Warming clojure-lsp cache for " project-root " ..."))
-    ;; initialize only answers once analysis, and the cache write, are done
     (initialize-lsp lsp-out lsp-in project-root)
-    ;; shutdown/exit before killing the process, so the cache is flushed
+    ;; the cache is flushed on shutdown, not on kill
     (try
       (write-lsp-message lsp-out (make-lsp-request "shutdown" nil))
       (Thread/sleep 1000)
@@ -525,73 +490,14 @@
     (.destroy lsp-process)
     (println "Cache warmed.")))
 
-;; ============================================================================
-;; Main Bridge Loop
-;; ============================================================================
-
-(defn run-bridge
-  "Main bridge entry point. Starts clojure-lsp, TCP server, and serves clients."
-  [project-root]
-  (let [project-root (or project-root (System/getProperty "user.dir"))
-        _ (println (str "Starting clj-lsp-bridge for " project-root))
-
-        ;; Stop any existing bridge
-        _ (stop-bridge project-root)
-
-        ;; Start clojure-lsp subprocess
-        lsp-process (start-lsp-process project-root)
-        lsp-out (.getOutputStream lsp-process)
-        lsp-in (.getInputStream lsp-process)
-
-        ;; Initialize LSP protocol
-        _ (println "Initializing clojure-lsp...")
-        _init-resp (initialize-lsp lsp-out lsp-in project-root)
-        _ (println "clojure-lsp initialized.")
-
-        ;; Start background reader loop
-        _reader-future (start-lsp-reader-loop lsp-in)
-
-        ;; Start TCP server
-        [^ServerSocket server-socket tcp-port] (start-tcp-server)
-        _ (write-pid-port-files! project-root tcp-port)
-        _ (println (str "Bridge listening on 127.0.0.1:" tcp-port))
-
-        ;; Shutdown hook
-        running (atom true)]
-
-    (.addShutdownHook (Runtime/getRuntime)
-                      (Thread. (fn []
-                                 (reset! running false)
-                                 (try (.close server-socket) (catch Exception _ nil))
-                                 (try (.destroy lsp-process) (catch Exception _ nil))
-                                 (cleanup-pid-port-files! project-root))))
-
-    ;; Accept client connections
-    (try
-      (while @running
-        (try
-          (let [client (.accept server-socket)]
-            (.setSoTimeout client 10000)
-            (future (handle-client-connection lsp-out client)))
-          (catch java.net.SocketException _
-            ;; Server socket closed during shutdown
-            (reset! running false))))
-      (finally
-        (try (.close server-socket) (catch Exception _ nil))
-        (try (.destroy lsp-process) (catch Exception _ nil))
-        (cleanup-pid-port-files! project-root)))))
-
 (defn run
-  "CLI entry: `start [ROOT]`, `stop [ROOT]` or `warm [ROOT]`.
-
-  Spawned by `clj-skill lsp` rather than invoked by hand."
+  "CLI entry: `start ROOT` (spawned by `clj-skill lsp`) or `warm [ROOT]`."
   [[command root]]
   (let [root (or root (System/getProperty "user.dir"))]
     (case command
       "start" (do (run-bridge root) 0)
-      "stop" (do (stop-bridge root) 0)
       "warm" (do (warm-cache root) 0)
       (do (binding [*out* *err*]
             (println (str "unknown lsp-bridge command: " command))
-            (println "expected one of: start, stop, warm"))
+            (println "expected one of: start, warm"))
           1))))
