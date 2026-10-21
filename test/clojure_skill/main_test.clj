@@ -1,5 +1,7 @@
 (ns clojure-skill.main-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [clojure-skill.main :as main]
             [clojure-skill.repl :as repl]))
 
@@ -35,3 +37,25 @@
       (binding [*err* (java.io.StringWriter.)]
         (reset! code (main/dispatch ["nope"] {}))))
     (is (= 1 @code))))
+
+(defn- run [& argv]
+  (let [err (java.io.StringWriter.)
+        code (volatile! nil)
+        out (with-out-str (binding [*err* err] (vreset! code (main/run argv))))]
+    {:code @code :out out :err (str err)}))
+
+(deftest a-keyword-pattern-is-searched-for-not-read-as-an-option
+  (let [f (str (fs/create-temp-file {:suffix ".clj"}))]
+    (spit f "(def m {:status 1})")
+    (is (str/includes? (:out (run "find" ":status" f)) ":1:9:"))))
+
+(deftest a-misspelled-option-fails-instead-of-being-ignored
+  (testing "--dryrun would otherwise write the file"
+    (let [{:keys [code err]} (run "replace" "f.clj" "(def x _)" "--dryrun")]
+      (is (= 1 code))
+      (is (str/includes? err "--dryrun")))))
+
+(deftest an-option-after-a-positional-argument-fails-instead-of-being-dropped
+  (let [{:keys [code err]} (run "cider" "refs" "-p" "1" "my-fn" "--ns" "my.ns")]
+    (is (= 1 code))
+    (is (str/includes? err "--ns"))))

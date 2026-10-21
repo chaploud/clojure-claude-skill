@@ -12,8 +12,23 @@
    :coerce {:port :long :timeout :long :line :long :col :long
             :limit :long :width :long
             :dry-run :boolean :no-prefilter :boolean :all :boolean
-            :cljfmt :boolean :no-revert :boolean
-            :log-level :keyword}})
+            :cljfmt :boolean :no-revert :boolean :help :boolean
+            :log-level :keyword}
+   :restrict [:port :host :timeout :file :line :col :project-root :ns :limit :width
+              :dry-run :no-prefilter :all :help :cljfmt :no-revert :log-level :log-file]
+   ;; A pattern such as :status is a form to search for, not an option.
+   :no-keyword-opts true})
+
+(defn- reject-late-options!
+  "babashka.cli stops reading options at the first positional argument after an
+  option, so `-p 1 my-fn --ns my.ns` leaves `--ns` unapplied."
+  [args]
+  (let [known (set (concat (map #(str "--" (name %)) (:restrict cli-spec))
+                           (map #(str "-" (name %)) (keys (:alias cli-spec)))))]
+    (when-let [late (first (filter known args))]
+      (throw (ex-info (str late " came after a positional argument and was not applied"
+                           " — put options before the arguments")
+                      {})))))
 
 (def help-text
   "clj-skill — Clojure tooling for coding agents
@@ -203,16 +218,20 @@ Line and column numbers are 1-based everywhere, matching editors and ripgrep.")
         (println help-text)
         1)))
 
+(defn run
+  "Run argv and return the exit code."
+  [argv]
+  (try
+    (let [{:keys [args opts]} (cli/parse-args argv cli-spec)]
+      (reject-late-options! args)
+      (if (or (:help opts) (empty? args))
+        (do (println help-text) 0)
+        (dispatch args opts)))
+    ;; Option parsing is inside the try too, so a malformed flag reads like the
+    ;; rest of the CLI rather than dumping a stack trace at the agent.
+    (catch Exception e
+      (binding [*out* *err*] (println (or (ex-message e) (str e))))
+      1)))
+
 (defn -main [& argv]
-  (System/exit
-   (try
-     (let [{:keys [args opts]} (cli/parse-args argv cli-spec)]
-       (if (or (:help opts) (empty? args))
-         (do (println help-text) 0)
-         (dispatch args opts)))
-     ;; Every failure gets one line on stderr. Option parsing is inside the try
-     ;; too, so a malformed flag reads like the rest of the CLI rather than
-     ;; dumping a stack trace at the agent.
-     (catch Exception e
-       (binding [*out* *err*] (println (or (ex-message e) (str e))))
-       1))))
+  (System/exit (run argv)))
