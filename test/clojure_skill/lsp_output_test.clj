@@ -32,3 +32,12 @@
   (testing "diagnostics are looked up by this string, and File.toURI's file:/a
             never equals clojure-lsp's file:///a"
     (is (= "file:///a/b.clj" (bridge/file->uri "/a/b.clj")))))
+
+(deftest location-uris-are-percent-decoded
+  (is (= "/a b/c.clj" (bridge/uri->file "file:///a%20b/c.clj")))
+  (is (= "/a/b.clj" (bridge/uri->file "file:/a/b.clj")))
+  (is (= "/m 2/x.jar:clojure/core.clj"
+         (bridge/uri->file "zipfile:///m%202/x.jar::clojure/core.clj")))
+  (is (= "/m 2/x.jar:clojure/core.clj"
+         (bridge/uri->file "jar:file:/m%202/x.jar!/clojure/core.clj")))
+  (is (= "/a b/c.clj" (uri-key->path (keyword "file:///a%20b/c.clj")))))

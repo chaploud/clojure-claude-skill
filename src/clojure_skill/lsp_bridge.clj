@@ -165,22 +165,15 @@
 
     file:…                -> /abs/path
     zipfile:…jar::inner   -> /abs/to.jar:inner
-    jar:file:…jar!/inner  -> /abs/to.jar:inner
-
-  Each scheme is matched without fixing the number of slashes after it, because
-  clojure-lsp emits file:/// while the JDK's own jar URIs use a single slash."
+    jar:file:…jar!/inner  -> /abs/to.jar:inner"
   [uri]
-  (cond
-    (str/starts-with? uri "jar:file:")
-    (-> uri (str/replace-first #"^jar:file:/*" "/") (str/replace "!/" ":"))
-
-    (str/starts-with? uri "zipfile:")
-    (-> uri (str/replace-first #"^zipfile:/*" "/") (str/replace "::" ":"))
-
-    (str/starts-with? uri "file:")
-    (str/replace-first uri #"^file:/*" "/")
-
-    :else uri))
+  (if-let [[_ scheme path] (re-matches #"(file|zipfile|jar:file):(.*)" uri)]
+    (let [decoded (.getPath (java.net.URI. (str "file:" path)))]
+      (case scheme
+        "file" decoded
+        "zipfile" (str/replace decoded "::" ":")
+        "jar:file" (str/replace decoded "!/" ":")))
+    uri))
 
 (defn start-lsp-process
   "Start clojure-lsp as subprocess in stdio mode.

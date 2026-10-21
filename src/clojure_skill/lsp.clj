@@ -246,9 +246,7 @@
   \"file:///a/b.clj\" splits it into the namespace \"file:\" and the name
   \"//a/b.clj\", so `name` alone yields a path with the leading directory gone."
   [uri-key]
-  (-> (str uri-key)
-      (subs 1)
-      (str/replace-first #"^file:/*" "/")))
+  (bridge/uri->file (subs (str uri-key) 1)))
 
 (defn- print-diagnostic [path {:keys [range severity message]}]
   (let [{:keys [line character]} (:start range)]
