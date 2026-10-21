@@ -64,18 +64,18 @@
 
 (defn slurp-nrepl-session [host port]
   (try
-    (let [session-file (tmp/nrepl-target-file {} {:host host :port port})]
+    (let [session-file (tmp/nrepl-target-file {:host host :port port})]
       (when (fs/exists? session-file)
         (edn/read-string (slurp session-file :encoding "UTF-8"))))
     (catch Exception _ nil)))
 
 (defn spit-nrepl-session [session-data host port]
-  (let [session-file (tmp/nrepl-target-file {} {:host host :port port})]
+  (let [session-file (tmp/nrepl-target-file {:host host :port port})]
     (fs/create-dirs (fs/parent session-file))
     (spit session-file (str (pr-str (assoc session-data :host host :port port)) "\n") :encoding "UTF-8")))
 
 (defn delete-nrepl-session [host port]
-  (fs/delete-if-exists (tmp/nrepl-target-file {} {:host host :port port})))
+  (fs/delete-if-exists (tmp/nrepl-target-file {:host host :port port})))
 
 (defn ls-sessions [host port]
   (try

@@ -32,7 +32,7 @@
 (defn list-connected
   "Stored connections that are still reachable with a live session."
   []
-  (->> (tmp/list-nrepl-session-files {})
+  (->> (tmp/list-nrepl-session-files)
        (map validate-stored-connection)
        (filter #(= :active (:status %)))
        vec))

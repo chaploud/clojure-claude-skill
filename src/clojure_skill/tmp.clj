@@ -23,17 +23,22 @@
            (some->> (.. gp info startInstant (orElse nil)) (str "-"))))
     (catch Exception _ nil)))
 
+(defn- base-dir []
+  (fs/path (or (System/getenv "XDG_RUNTIME_DIR") (System/getProperty "java.io.tmpdir")) "clojure-skill"))
+
 (defn session-root [{:keys [session-id]}]
-  (str (fs/path (or (System/getenv "XDG_RUNTIME_DIR") (System/getProperty "java.io.tmpdir"))
-                "clojure-skill"
+  (str (fs/path (base-dir)
                 (str (sanitize (or session-id (gpid-id) "global"))
                      "-proj-" (sha1 (str (fs/normalize (fs/absolutize (System/getProperty "user.dir")))))))))
 
-(defn- nrepl-dir [ctx]
-  (fs/path (session-root ctx) "nrepl"))
+;; Keyed by agent session only: the working directory would split one REPL
+;; session in two after a `cd`. Outside session-root so the Stop hook, which
+;; fires every turn, does not forget the session between turns.
+(defn- nrepl-dir []
+  (fs/path (base-dir) (str (sanitize (or (gpid-id) "global")) "-nrepl")))
 
-(defn nrepl-target-file [ctx {:keys [host port]}]
-  (str (fs/path (nrepl-dir ctx) (format "target-%s-%s.edn" (sanitize (or host "127.0.0.1")) port))))
+(defn nrepl-target-file [{:keys [host port]}]
+  (str (fs/path (nrepl-dir) (format "target-%s-%s.edn" (sanitize (or host "127.0.0.1")) port))))
 
 (defn backup-path [ctx absolute-file]
   (let [abs (fs/normalize (fs/absolutize absolute-file))
@@ -41,8 +46,8 @@
     (str (fs/path (session-root ctx) "backups" (subs h 0 2) (subs h 2 4)
                   (str h "--" (sanitize (or (fs/file-name abs) "unnamed")))))))
 
-(defn list-nrepl-session-files [ctx]
-  (let [dir (nrepl-dir ctx)]
+(defn list-nrepl-session-files []
+  (let [dir (nrepl-dir)]
     (if (fs/exists? dir)
       (vec (keep #(try (edn/read-string (slurp (str %) :encoding "UTF-8")) (catch Exception _ nil))
                  (fs/glob dir "target-*.edn")))
