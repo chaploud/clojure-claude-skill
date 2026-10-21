@@ -11,7 +11,7 @@
   "File extensions this skill treats as Clojure source."
   #{"clj" "cljs" "cljc" "cljd" "bb" "lpy" "edn"})
 
-(def ^:private ignored-dirs
+(def ignored-dirs
   #{"node_modules" "target" ".git" ".cpcache" ".shadow-cljs" ".lsp" ".clj-kondo"
     "build" ".dart_tool" ".cljd" "out"})
 
@@ -24,9 +24,12 @@
   [file-path]
   (when (fs/regular-file? file-path)
     (with-open [r (io/reader (fs/file file-path))]
-      (some->> (first (line-seq r))
-               (re-matches #"^#!/[^\s]+/(bb|env\s{1,3}bb)(\s.*)?$")
-               boolean))))
+      ;; a bounded read: an extensionless binary may have no newline at all
+      (let [buf (char-array 256)
+            n (.read r buf)]
+        (when (pos? n)
+          (boolean (re-matches #"^#!/[^\s]+/(bb|env\s{1,3}bb)(\s.*)?$"
+                               (or (first (str/split-lines (String. buf 0 n))) ""))))))))
 
 (defn extension
   "Lower-cased extension of path, or nil when it has none."
@@ -41,31 +44,43 @@
      (or (contains? extensions (extension path))
          (babashka-shebang? path)))))
 
-(defn- ignored? [path]
-  (some ignored-dirs (map str (fs/components path))))
+(defn- skipped-dir?
+  "A directory below the one being walked that holds build output, dependencies,
+  or another git checkout (a worktree or submodule would repeat every match)."
+  [dir]
+  (or (contains? ignored-dirs (str (fs/file-name dir)))
+      (fs/exists? (fs/path dir ".git"))))
+
+(defn- walk [root]
+  (let [found (volatile! [])]
+    (fs/walk-file-tree root
+                       {:follow-links true
+                        :pre-visit-dir (fn [dir _]
+                                         (if (and (not= dir root) (skipped-dir? dir))
+                                           :skip-subtree
+                                           :continue))
+                        :visit-file (fn [file _]
+                                      (when (if (extension file)
+                                              (contains? extensions (extension file))
+                                              (try (babashka-shebang? file) (catch Exception _ false)))
+                                        (vswap! found conj file))
+                                      :continue)
+                        ;; a symlink loop or an unreadable entry is skipped, not fatal
+                        :visit-file-failed (fn [_ _] :continue)})
+    @found))
 
 (defn source-files
-  "Clojure source files under paths, skipping build and vendor directories.
+  "Clojure source files under paths.
 
-  A path given explicitly is used even when its extension is unknown, so an
-  extensionless Babashka script can be named directly; only files found by
-  walking a directory are filtered.
-
-  Throws on a path that does not exist, because an empty result would otherwise
-  read as \"nothing matched\" when the real answer is \"you named the wrong path\"."
+  A path given explicitly is used even when its extension is unknown. Throws on
+  a path that does not exist, because an empty result would otherwise read as
+  \"nothing matched\" when the real answer is \"you named the wrong path\"."
   [paths]
   (->> paths
        (mapcat (fn [p]
                  (cond
-                   (fs/directory? p)
-                   (->> (file-seq (fs/file p))
-                        (filter #(.isFile ^java.io.File %))
-                        (map fs/path)
-                        (remove ignored?)
-                        (filter #(contains? extensions (extension %))))
-
+                   (fs/directory? p) (walk (fs/path p))
                    (fs/exists? p) [(fs/path p)]
-
                    :else (throw (ex-info (str "no such file or directory: " p) {:path p})))))
-       (map str)
+       (map (comp str fs/normalize))
        distinct))

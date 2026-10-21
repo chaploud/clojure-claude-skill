@@ -38,3 +38,40 @@
       (spit (str (fs/path dir "src" "d.md")) "not clojure")
       (is (= 1 (count (files/source-files [(str dir)]))))
       (finally (fs/delete-tree dir)))))
+
+(defn- with-tree [files f]
+  (let [dir (fs/create-temp-dir)]
+    (try
+      (doseq [[path content] files]
+        (fs/create-dirs (fs/parent (fs/path dir path)))
+        (spit (str (fs/path dir path)) content))
+      (f dir)
+      (finally (fs/delete-tree dir)))))
+
+(defn- names [paths] (set (map #(str (fs/file-name %)) paths)))
+
+(deftest a-project-inside-a-directory-named-like-build-output-is-still-walked
+  (with-tree {"out/proj/src/a.clj" "(ns a)"}
+    (fn [dir]
+      (is (= #{"a.clj"} (names (files/source-files [(str (fs/path dir "out" "proj"))]))))
+      (is (= #{"a.clj"} (names (files/source-files [(str (fs/path dir "out"))])))
+          "the directory named is walked even if its own name is ignored"))))
+
+(deftest another-git-checkout-below-the-root-is-not-walked
+  (testing "a worktree under .claude/worktrees would repeat every match"
+    (with-tree {"src/a.clj" "(ns a)"
+                ".claude/worktrees/w/.git" "gitdir: elsewhere"
+                ".claude/worktrees/w/src/a.clj" "(ns a)"}
+      (fn [dir] (is (= 1 (count (files/source-files [(str dir)]))))))))
+
+(deftest a-babashka-script-without-an-extension-is-found-by-walking
+  (with-tree {"bin/deploy" "#!/usr/bin/env bb\n(println 1)\n"
+              "bin/blob" "no newline and not a script"
+              "bin/blank-first-line" "\n(println 1)"}
+    (fn [dir] (is (= #{"deploy"} (names (files/source-files [(str dir)])))))))
+
+(deftest a-symlink-loop-does-not-repeat-files
+  (with-tree {"a/x.clj" "(ns x)"}
+    (fn [dir]
+      (fs/create-sym-link (fs/path dir "a" "up") (fs/path dir))
+      (is (= 1 (count (files/source-files [(str dir)])))))))

@@ -188,3 +188,50 @@
                               #"\( opened at line 3, column 1 is not closed; `clj-skill repair .*` can balance it"
                               (sexp/replace-form (str file) "(defn g &)" {})))
         (finally (fs/delete-if-exists file))))))
+
+(deftest a-call-inside-an-anonymous-fn-literal-matches-a-list-pattern
+  (is (= 2 (count (matches "(assoc _ :id &)" "(map #(assoc % :id 1) xs)\n(map (fn [m] (assoc m :id 1)) xs)")))))
+
+(deftest discarded-forms-are-not-code
+  (is (str/includes? (first (matches "(defn helper &)" "#_(defn helper [] :old)")) "no match"))
+  (is (= 1 (count (matches "(foo _)" "(foo #_x 1)")))))
+
+(deftest a-form-with-metadata-is-reported-once
+  (is (= 1 (count (matches "(defn &)" "^:foo (defn f [] 1)"))))
+  (is (= 1 (count (matches "helper" "(defn ^:private helper [] 1)")))))
+
+(deftest replace-keeps-metadata-written-outside-the-form
+  (let [{:keys [content]} (replace-in "^:foo (defn f [] 1)\n" "(defn f &)" "(defn f [] 2)" {})]
+    (is (= "^:foo (defn f [] 2)\n" content))))
+
+(deftest a-trailing-comment-in-the-replacement-does-not-swallow-the-next-form
+  (let [{:keys [content]} (replace-in "(def a 1) (def b 2)\n" "(def a _)" "(def a 2) ;; note" {})]
+    (is (str/includes? content ";; note\n"))
+    (is (= 2 (count (re-seq #"\(def " content))))))
+
+(deftest a-nested-match-is-named-when-replace-refuses
+  (let [file (fs/create-temp-file {:suffix ".clj"})
+        err (java.io.StringWriter.)]
+    (try
+      (spit (str file) "(comment\n  (defn f [] 1))\n")
+      (binding [*err* err *in* (java.io.StringReader. "(defn f [] 2)")]
+        (with-out-str (sexp/replace-form (str file) "(defn f &)" {})))
+      (is (str/includes? (str err) "nested: "))
+      (is (str/includes? (str err) ":2:3:"))
+      (finally (fs/delete-if-exists file)))))
+
+(deftest a-parse-error-names-the-input-that-failed
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^pattern: " (sexp/parse-pattern "(defn")))
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^replacement \(stdin\): "
+                        (sexp/parse-replacement "(def a \"x"))))
+
+(deftest the-prefilter-follows-symlinked-directories
+  (let [dir (fs/create-temp-dir)]
+    (try
+      (fs/create-dirs (fs/path dir "ext"))
+      (fs/create-dirs (fs/path dir "src"))
+      (spit (str (fs/path dir "ext" "z.clj")) "(defn uses [] 1)")
+      (fs/create-sym-link (fs/path dir "src" "linked") (fs/path dir "ext"))
+      (is (str/includes? (with-out-str (sexp/find-forms "(defn uses &)" [(str (fs/path dir "src"))] {}))
+                         "z.clj:1:1"))
+      (finally (fs/delete-tree dir)))))

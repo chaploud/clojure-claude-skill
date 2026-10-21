@@ -30,10 +30,8 @@
 ;; `{:a 1 :b 2}` does not match `{:b 2 :a 1}`; and `'x` does not match
 ;; `(quote x)`, because they are different nodes.
 
-(defn- significant
-  "Children of node with whitespace and comments dropped."
-  [node]
-  (remove n/whitespace-or-comment? (n/children node)))
+(defn- significant [node]
+  (remove #(or (n/whitespace-or-comment? %) (= :uneval (n/tag %))) (n/children node)))
 
 (defn- leaf-string [node]
   (str/trim (n/string node)))
@@ -62,7 +60,9 @@
       (= wildcard pat) true
       (n/inner? pattern) (let [node (if (= :meta (n/tag pattern)) node (unwrap-meta node))]
                            (and (n/inner? node)
-                                (= (n/tag pattern) (n/tag node))
+                                (or (= (n/tag pattern) (n/tag node))
+                                    ;; #(f %) is a call to f as much as (fn [x] (f x))
+                                    (= [:list :fn] [(n/tag pattern) (n/tag node)]))
                                 (match-children? (significant pattern) (significant node))))
       :else (let [node (unwrap-meta node)]
               (and (not (n/inner? node)) (= pat (leaf-string node)))))))
@@ -97,7 +97,9 @@
   "Parse s, returning [forms-node significant-forms] or throwing when s does not
   hold exactly one form. Label names s in the error."
   [s label]
-  (let [root (p/parse-string-all s)
+  (let [root (try (p/parse-string-all s)
+                  (catch Exception e
+                    (throw (ex-info (str label ": " (ex-message e)) {:source s} e))))
         forms (significant root)]
     (when-not (= 1 (count forms))
       (throw (ex-info (format "%s must be exactly one form, got %d" label (count forms))
@@ -116,7 +118,7 @@
   The whole parsed input is kept rather than just the form, so a leading `;;`
   line the caller wrote is inserted with it instead of being silently dropped."
   [s]
-  (first (parse-forms s "replacement")))
+  (first (parse-forms s "replacement (stdin)")))
 
 ;; ============================================================================
 ;; Scanning
@@ -129,6 +131,14 @@
   would name keys the file does not contain."
   [loc]
   (some-> (z/up loc) z/node n/tag (= :namespaced-map)))
+
+(defn- discarded? [loc]
+  (some #(= :uneval (z/tag %)) (take-while some? (iterate z/up loc))))
+
+(defn- annotated-value?
+  "Whether loc is the value of `^meta value`, which the :meta node already stands for."
+  [loc]
+  (and (= :meta (some-> (z/up loc) z/tag)) (nil? (z/right loc))))
 
 (defn- scan
   "Zipper locations whose node matches pattern.
@@ -143,38 +153,40 @@
         (recur (step loc)
                (if (and (not (z/whitespace-or-comment? loc))
                         (not (namespaced-map-body? loc))
+                        (not (annotated-value? loc))
+                        (not (discarded? loc))
                         (match-node? pattern (z/node loc)))
                  (conj acc loc)
                  acc))))))
 
-(defn- pattern-literals
-  "Literal leaf strings in pattern, depth-first, excluding the wildcards.
-  Used to pre-filter candidate files with ripgrep."
-  [pattern]
+(defn- pattern-literals [pattern]
   (if (n/inner? pattern)
     (mapcat pattern-literals (significant pattern))
     (let [s (leaf-string pattern)]
       (when-not (#{wildcard rest-marker} s) [s]))))
 
 (defn- ripgrep-files
-  "Set of files under paths that ripgrep says contain literal.
+  "Set of normalized paths under paths that ripgrep says contain literal.
 
-  Returns nil when ripgrep cannot answer (missing, or exited with an error), so
-  the caller scans everything rather than reading rg's empty output as \"nothing
-  matches\". `--no-ignore --hidden` keeps rg's file set the same as ours: rg
-  otherwise skips gitignored paths, and a generated or vendored source would
-  silently drop out of the search."
+  nil when ripgrep cannot answer (missing, or exited with an error), so the
+  caller scans everything rather than reading rg's empty output as \"nothing
+  matches\". rg walks the same files as files/source-files: `--no-ignore
+  --hidden` so gitignored sources are searched, `--follow` for symlinked
+  directories. It only reads files with a Clojure extension, so the caller scans
+  extensionless scripts itself."
   [literal paths]
   (when literal
     (try
-      (let [globs (mapcat (fn [ext] ["--glob" (str "*." ext)]) files/extensions)
-            {:keys [exit out]} (process/sh (concat ["rg" "-l" "--no-ignore" "--hidden"
+      (let [{:keys [exit out]} (process/sh (concat ["rg" "-l" "--no-ignore" "--hidden" "--follow"
                                                     "--fixed-strings"]
-                                                   globs
+                                                   (mapcat (fn [ext] ["--iglob" (str "*." ext)])
+                                                           files/extensions)
+                                                   (mapcat (fn [d] ["--glob" (str "!" d "/")])
+                                                           files/ignored-dirs)
                                                    ["--" literal]
                                                    paths))]
         (case exit
-          0 (set (str/split-lines (str/trim out)))
+          0 (set (map (comp str fs/normalize) (str/split-lines (str/trim out))))
           1 #{}
           nil))
       (catch Exception _ nil))))
@@ -280,9 +292,10 @@
   (let [pattern (parse-pattern pattern-str)
         paths (or (seq paths) ["."])
         allowed (when-not no-prefilter
-                  (ripgrep-files (first (pattern-literals pattern)) paths))
+                  ;; every literal is in every match, so the longest narrows the most
+                  (ripgrep-files (last (sort-by count (pattern-literals pattern))) paths))
         candidates (cond->> (files/source-files paths)
-                     allowed (filter (comp allowed str)))
+                     allowed (filter #(or (allowed %) (nil? (files/extension %)))))
         failures (atom 0)
         hits (for [path candidates
                    loc (try (scan pattern (zloc-of-file path (slurp path)) false)
@@ -297,7 +310,7 @@
     (when (seq (drop limit hits))
       (println (format ";; %d shown; the search stopped here, so later files were not read — raise --limit"
                        (count shown))))
-    (when (empty? shown)
+    (when (and (empty? shown) (pos? limit))
       (println (format ";; no match for %s in %d file(s)%s"
                        pattern-str (count candidates)
                        (if (pos? @failures) (format ", %d unreadable" @failures) ""))))
@@ -316,9 +329,14 @@
         matches (scan pattern (zloc-of-file path source) true)]
     (cond
       (empty? matches)
-      (do (binding [*out* *err*]
-            (println (format "%s: no top-level form matches %s" path pattern-str)))
-          1)
+      (let [nested (scan pattern (zloc-of-file path source) false)]
+        (binding [*out* *err*]
+          (println (format "%s: no top-level form matches %s" path pattern-str))
+          (doseq [loc nested]
+            (println (str "  nested: " (describe path loc 100))))
+          (when (seq nested)
+            (println "  replace edits only top-level forms — replace the form that encloses it")))
+        1)
 
       (< 1 (count matches))
       (do (binding [*out* *err*]
@@ -330,7 +348,16 @@
 
       :else
       (let [new-node (parse-replacement (str/trim (slurp *in*)))
+            new-node (cond-> new-node
+                       ;; trimming dropped the newline that ends a trailing comment,
+                       ;; which would comment out whatever follows on the line
+                       (= :comment (some-> new-node n/children last n/tag))
+                       (-> n/children vec (conj (n/newlines 1)) n/forms-node))
             loc (first matches)
+            ;; `^:foo (defn f …)` matched through its metadata; keep the metadata
+            loc (if (and (= :meta (z/tag loc)) (not= :meta (n/tag (first (significant new-node)))))
+                  (-> loc z/down z/rightmost)
+                  loc)
             [line col] (z/position loc)
             old-node (z/node loc)
             updated (restore-line-endings source (z/root-string (z/replace loc new-node)))]
