@@ -3,12 +3,13 @@
 
   The bridge is started per project and reused, because clojure-lsp's startup
   analysis is what makes the first query expensive; the project root is found by
-  walking up from the queried file, so several projects added with /add-dir each
-  get their own."
+  walking up from the queried file or the working directory, so several projects
+  added with /add-dir each get their own."
   (:require [babashka.fs :as fs]
             [babashka.process :as process]
             [cheshire.core :as json]
             [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure-skill.lsp-bridge :as bridge])
   (:import [java.net Socket]))
 
@@ -16,28 +17,39 @@
   "Files that mark a Clojure project root, in priority order."
   ["deps.edn" "project.clj" "bb.edn" "shadow-cljs.edn"])
 
+(defn- existing-path [path]
+  (if (fs/exists? path)
+    (str (fs/real-path path))
+    (throw (ex-info (str "no such file: " path) {:path path}))))
+
 (defn detect-project-root
-  "Nearest ancestor of file-path holding a project marker.
+  "Nearest directory at or above path holding a project marker.
 
   Symlinks are resolved first so that a file reached through a link and the same
   file reached directly do not start two bridges for one project."
-  [file-path]
-  (when file-path
-    (let [real (fs/real-path file-path)
-          start (if (fs/directory? real) real (fs/parent real))]
-      (loop [dir start]
-        (when (and dir (not= (str dir) "/"))
-          (if (some #(fs/exists? (fs/path dir %)) project-markers)
-            (str dir)
-            (recur (fs/parent dir))))))))
+  [path]
+  (let [real (fs/path (existing-path path))]
+    (loop [dir (if (fs/directory? real) real (fs/parent real))]
+      (when (and dir (not= (str dir) "/"))
+        (if (some #(fs/exists? (fs/path dir %)) project-markers)
+          (str dir)
+          (recur (fs/parent dir)))))))
 
 (defn resolve-root
-  "Project root for a query: an explicit root, else the queried file's project,
-  else the working directory."
+  "Project root for a query: an explicit root, else the project holding the
+  queried file, else the one holding the working directory.
+
+  Refuses rather than falling back to the working directory, which can be $HOME:
+  clojure-lsp would index all of it and write .lsp/ there."
   [{:keys [project-root file]}]
-  (or project-root
-      (when file (detect-project-root file))
-      (System/getProperty "user.dir")))
+  (when file (existing-path file))
+  (if project-root
+    (existing-path project-root)
+    (let [from (or file (System/getProperty "user.dir"))]
+      (or (detect-project-root from)
+          (throw (ex-info (format "no %s at or above %s — pass --project-root"
+                                  (str/join ", " project-markers) from)
+                          {}))))))
 
 ;; ============================================================================
 ;; Bridge lifecycle
