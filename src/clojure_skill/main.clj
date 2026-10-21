@@ -10,11 +10,11 @@
 (def ^:private cli-spec
   {:alias {:p :port :H :host :t :timeout :f :file :h :help}
    :coerce {:port :long :timeout :long :line :long :col :long
-            :limit :long :width :long
+            :limit :long :width :long :max-output :long
             :dry-run :boolean :no-prefilter :boolean :all :boolean
             :cljfmt :boolean :no-revert :boolean :help :boolean
             :log-level :keyword}
-   :restrict [:port :host :timeout :file :line :col :project-root :ns :limit :width
+   :restrict [:port :host :timeout :max-output :file :line :col :project-root :ns :limit :width
               :dry-run :no-prefilter :all :help :cljfmt :no-revert :log-level :log-file]
    ;; A pattern such as :status is a form to search for, not an option.
    :no-keyword-opts true})
@@ -73,7 +73,8 @@ Static analysis (needs clojure-lsp)
 Options
   -p, --port N       nREPL port; inferred when exactly one server matches this directory
   -H, --host HOST    nREPL host (default 127.0.0.1)
-  -t, --timeout MS   evaluation timeout (default 120000)
+  -t, --timeout MS   deadline for the whole evaluation; exits 124 when it passes (default 120000)
+      --max-output N cut eval output after N characters (default 50000, 0 = no limit)
       --ns NS        namespace to resolve a symbol in (cider)
       --limit N      maximum matches to print (find, default 50)
       --no-prefilter scan every file instead of narrowing with ripgrep (find)
@@ -160,7 +161,7 @@ Line and column numbers are 1-based everywhere, matching editors and ripgrep.")
              (if (str/blank? code)
                (do (binding [*out* *err*] (println "no code given; pass it as an argument or on stdin"))
                    1)
-               (call 'clojure-skill.repl/eval-code (assoc (connection opts) :code code))))
+               (call 'clojure-skill.repl/eval-code (assoc (connection opts) :code code :max-output (:max-output opts)))))
     (do (binding [*out* *err*] (println (str "unknown repl command: " (first args)))) 1)))
 
 (defn- run-cider [args opts]
