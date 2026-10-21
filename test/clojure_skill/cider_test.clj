@@ -12,6 +12,7 @@
 (def ^:private print-test-failures #'cider/print-test-failures)
 (def ^:private report-run #'cider/report-run)
 (def ^:private context-label #'cider/context-label)
+(def ^:private test-query #'cider/test-query)
 (def ^:private static-alternatives @#'cider/static-alternatives)
 
 (deftest file-urls-become-plain-paths
@@ -75,18 +76,48 @@
                           :broken-test [{"type" "fail" "var" "broken-test" "ns" "my.ns"
                                          "file" "my/ns.clj" "line" 12
                                          "expected" "(= 1 2)" "actual" "(not (= 1 2))"
-                                         "context" [] "message" ""}]}}))]
+                                         "context" [] "message" ""}]}}
+                 (constantly nil)))]
       (is (str/includes? out "my/ns.clj:12: FAIL my.ns/broken-test"))
       (is (str/includes? out "expected: (= 1 2)"))
       (is (not (str/includes? out "passing-test"))))))
 
-(deftest a-run-with-no-tests-is-a-failure-when-namespaces-were-named
+(def ^:private no-file (constantly nil))
+
+(deftest a-run-with-no-tests-is-a-failure-unless-it-is-a-retest
   (testing "a misspelled or unloaded namespace must not read as a green run"
-    (with-out-str
-      (is (= 1 (report-run {:summary {}} true)))
-      (is (= 0 (report-run {:summary {}} false)))
-      (is (= 1 (report-run {:summary {"test" 1 "fail" 1}} false)))
-      (is (= 0 (report-run {:summary {"test" 1 "pass" 1}} true))))))
+    (binding [*err* (java.io.StringWriter.)]
+      (with-out-str
+        (is (= 1 (report-run {:summary {"var" 0 "test" 0 "pass" 0 "fail" 0 "error" 0}} no-file "none")))
+        (is (= 1 (report-run {:summary {}} no-file "none")))
+        (is (= 0 (report-run {:summary {}} no-file nil)))
+        (is (= 1 (report-run {:summary {"var" 1 "test" 1 "fail" 1}} no-file nil)))
+        (is (= 0 (report-run {:summary {"var" 1 "test" 1 "pass" 1}} no-file "none")))))))
+
+(deftest an-erroring-test-prints-the-exception-and-the-test-s-own-file
+  (let [out (with-out-str
+              (print-test-failures
+               {"demo.core-test" {"boom-test" [{"type" "error" "file" "core.clj" "line" 11
+                                                "expected" "(= 1 (c/boom 1))\n"
+                                                "error" "clojure.lang.ExceptionInfo: boom! {:x 1}"}]}}
+               (fn [ns v] (when (= [ns v] ["demo.core-test" "boom-test"]) "/p/test/demo/core_test.clj"))))]
+    (is (str/includes? out "/p/test/demo/core_test.clj:11: ERROR demo.core-test/boom-test"))
+    (is (str/includes? out "error:    clojure.lang.ExceptionInfo: boom! {:x 1}"))))
+
+(deftest cider-s-op-specific-error-statuses-count-as-failures
+  (is (every? cider/error-status? ["fn-refs-error" "apropos-error" "ns-vars-with-meta-error"
+                                   "eval-error" "namespace-not-found" "unknown-op"]))
+  (is (not-any? cider/error-status? ["done" "no-info" "no-error"])))
+
+(deftest a-ns-var-target-runs-only-that-var
+  (is (= {"ns-query" {"exactly" ["a.b-test"]} "exactly" ["a.b-test/x"]}
+         (test-query ["a.b-test/x"])))
+  (is (= {"ns-query" {"exactly" ["a.b-test"]}} (test-query ["a.b-test"])))
+  (is (thrown? Exception (test-query ["a.b-test" "a.b-test/x"]))))
+
+(deftest a-repl-defined-var-s-empty-file-url-is-not-a-path
+  (is (nil? (url->path [])))
+  (is (nil? (url->path ""))))
 
 (deftest an-unrecognised-inspector-item-is-still-shown
   (is (= "x{:a 1}" (render-inspect ["x" {:a 1}]))))

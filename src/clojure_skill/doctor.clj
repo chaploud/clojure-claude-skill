@@ -51,7 +51,10 @@
 (defn- report-servers []
   (println)
   (println "nREPL servers")
-  (let [servers (filter :valid (repl/discover))]
+  (let [discovered (repl/discover)
+        servers (filter :valid discovered)]
+    (when-not (:lsof-available (meta discovered))
+      (println "  lsof could not be run, so only .nrepl-port was checked"))
     (if (empty? servers)
       (println "  none found — start one, then `clj-skill repl ports` to confirm")
       (doseq [{:keys [host port env-type cider? project-dir matches-cwd]} servers]
