@@ -53,3 +53,14 @@
 (deftest a-missing-file-is-named-as-missing
   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no such file: /no/such.clj"
                         (lsp/resolve-root {:file "/no/such.clj"}))))
+
+(deftest the-queried-symbol-is-the-one-under-the-column
+  (let [text "(defn greet [n] (c/greet n))"]
+    (is (= "defn" (lsp/symbol-at text 2)))
+    (is (= "greet" (lsp/symbol-at text 7)))
+    (is (= "greet" (lsp/symbol-at text 11)))
+    (is (= "c/greet" (lsp/symbol-at text 18)))
+    (testing "a delimiter, whitespace or a column past the end is no symbol"
+      (is (nil? (lsp/symbol-at text 1)))
+      (is (nil? (lsp/symbol-at text 6)))
+      (is (nil? (lsp/symbol-at text 99))))))

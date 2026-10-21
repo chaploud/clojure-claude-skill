@@ -266,21 +266,52 @@
       (do (println (if file (format ";; no diagnostics for %s" file) ";; no diagnostics"))
           (if (:stale resp) 1 0)))))
 
-(defn- position [{:keys [file line col]}]
-  {:file (str (fs/absolutize file))
-   :line (parse-long (str line))
-   :col (parse-long (str col))})
+(defn symbol-at
+  "The symbol whose characters include 1-based col in text, or nil."
+  [text col]
+  (let [m (re-matcher #"[^\s,()\[\]{}\"';@^`~]+" text)]
+    (loop []
+      (when (.find m)
+        (cond
+          (<= (.start m) (dec col) (dec (.end m))) (.group m)
+          (< (dec col) (.start m)) nil
+          :else (recur))))))
+
+(defn- position
+  "The queried position, checked against the file so that a typo in it is an
+  error rather than an empty answer."
+  [{:keys [file line col]}]
+  (let [path (existing-path file)
+        line (parse-long (str line))
+        col (parse-long (str col))
+        lines (str/split-lines (slurp path))
+        text (when (<= 1 line (count lines)) (nth lines (dec line)))]
+    (when-not text
+      (throw (ex-info (format "%s has %d lines; --line %d is outside it" file (count lines) line) {})))
+    (let [sym (symbol-at text col)]
+      (when-not sym
+        (throw (ex-info (format "no symbol at %d:%d (%s)" line col
+                                (if (<= 1 col (count text))
+                                  (str "'" (nth text (dec col)) "'")
+                                  "past the end of the line"))
+                        {})))
+      (println (str ";; symbol: " sym))
+      {:file path :line line :col col :symbol sym})))
 
 (defn- print-locations [locations]
   (doseq [{:keys [file line col]} locations]
     (println (format "%s:%d:%d" file line col))))
+
+(defn- print-empty [root sym what]
+  (println (str ";; " what))
+  (println (format ";; cross-check: rg -nw -F '%s' '%s'" (last (str/split sym #"/")) root)))
 
 (defn references [root opts]
   (let [pos (position opts)
         resp (query root (assoc pos :command "references"))]
     (if (seq (:references resp))
       (print-locations (:references resp))
-      (println ";; no references"))
+      (print-empty root (:symbol pos) "no references"))
     (if (:stale resp) 1 0)))
 
 (defn definition [root opts]
@@ -288,7 +319,7 @@
         resp (query root (assoc pos :command "definition"))]
     (if (seq (:definitions resp))
       (print-locations (:definitions resp))
-      (println ";; definition not found"))
+      (print-empty root (:symbol pos) "definition not found"))
     (if (:stale resp) 1 0)))
 
 (defn hover [root opts]
